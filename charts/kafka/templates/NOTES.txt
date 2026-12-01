@@ -15,6 +15,12 @@ Kafka 已部署（separated：controller {{ int .Values.controller.replicaCount 
           controller = {{ include "kafka.storageClassDesc" (dict "persistence" .Values.controller.persistence) }}
           {{- end }}
 集群 ID : kubectl -n {{ $ns }} get secret {{ include "kafka.clusterIdSecretName" . }} -o jsonpath='{.data.cluster-id}' | base64 -d
+{{- if eq (include "kafka.imageVariant" .) "jvm" }}
+JVM 堆  : {{ include "kafka.jvmHeapOpts" (dict "ctx" . "heapOpts" .Values.broker.heapOpts) }}
+          按 broker 容器 limit（{{ .Values.broker.resources.limits.memory }}）的百分比推导，改 limit 即改堆
+{{- else }}
+JVM 堆  : native 变体没有 JVM，未注入任何堆参数
+{{- end }}
 
 1) 看 Pod 状态：
    kubectl -n {{ $ns }} get pod -l app.kubernetes.io/instance={{ .Release.Name }} -o wide
@@ -124,4 +130,22 @@ Kafka 已部署（separated：controller {{ int .Values.controller.replicaCount 
    combined 模式下 controller 与 broker 同 Pod，node.id 从 broker.nodeIdBase
    （默认 100）开始编号。要扩到更大规模或做资源隔离，请改用 mode=separated
    ——但那是重建集群，不能原地切换（PVC 里的 meta.properties 记着旧角色）。
+{{- end }}
+{{- if eq (include "kafka.imageVariant" .) "jvm" }}
+
+注意（JVM 堆不要手调）：
+   堆是按容器 limit 的百分比算的（-XX:MaxRAMPercentage），没有写死 -Xmx：
+   改 broker.resources.limits.memory 堆会自动跟着变，不需要再动 heapOpts。
+   反过来，一旦填了 heapOpts（或 broker.heapOpts / controller.heapOpts），
+   百分比方案就整体失效，堆不再随 limit 走 —— 除非确实需要固定堆，否则留空。
+   {{- if ne (float64 .Values.jvm.initialRAMPercentage) (float64 .Values.jvm.maxRAMPercentage) }}
+
+   当前 initial({{ .Values.jvm.initialRAMPercentage }}%) < max({{ .Values.jvm.maxRAMPercentage }}%)，
+   G1 会在两者之间伸缩堆，伸缩会触发 Full GC。Kafka 官方建议 -Xms == -Xmx，
+   想彻底避免就把 jvm.initialRAMPercentage 设成和 maxRAMPercentage 相同。
+   {{- end }}
+
+   核对实际生效的 JVM 参数（java 是 PID 1，不需要 ps）：
+     kubectl -n {{ $ns }} exec -it {{ include "kafka.brokerStsName" . }}-0 -- \
+       tr '\0' '\n' < /proc/1/cmdline | grep -E 'RAMPercentage|MaxGCPause'
 {{- end }}

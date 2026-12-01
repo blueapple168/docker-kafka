@@ -134,6 +134,67 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 
 {{/* ---------------------------------------------------------------------------
+  JVM 参数
+
+  核心原则：堆大小从容器 limit 推导，不写死 -Xmx。
+  - JVM（JDK 10+，本镜像为 Temurin 25）默认开启 UseContainerSupport，自己读
+    cgroup 的 memory limit，所以 -XX:MaxRAMPercentage 天然跟着
+    resources.limits.memory 走，模板里不需要解析 "4Gi" 这种字符串。
+  - 也正因为如此 limits.memory 必须存在：没有 limit 时 JVM 按宿主机内存算
+    百分比，堆会撑爆节点。这条由 _validate.tpl 的资源校验兜底。
+  - native 变体没有 JVM（GraalVM AOT 二进制），这里一律不注入。
+
+  为什么还要显式给 performanceOpts：
+  镜像的 docker/jvm/launch 在 exec kafka-server-start.sh 之前，总会把
+  KAFKA_JVM_PERFORMANCE_OPTS 拼成 "<原值> -XX:SharedArchiveFile=..."，变量
+  因此永远非空；而 bin/kafka-run-class.sh 只在它为空时才套用自带的
+  "-XX:+UseG1GC -XX:MaxGCPauseMillis=20 -XX:InitiatingHeapOccupancyPercent=35
+   -XX:+ExplicitGCInvokesConcurrent"，默认值实际被静默丢掉了。
+  这里显式写全，等于把上游本来的调优补回来。
+--------------------------------------------------------------------------- */}}
+{{- define "kafka.imageVariant" -}}
+{{- .Values.image.variant | default "jvm" -}}
+{{- end -}}
+
+{{/*
+  堆参数。
+  参数：ctx = 根上下文，heapOpts = 该角色的覆盖项（broker / controller 各一份）。
+  heapOpts 非空 → 原样使用（老写法保留兼容）；否则按 limit 百分比推导。
+*/}}
+{{- define "kafka.jvmHeapOpts" -}}
+{{- if eq (include "kafka.imageVariant" .ctx) "jvm" -}}
+{{- if .heapOpts -}}
+{{- .heapOpts -}}
+{{- else -}}
+{{- $o := list "-XX:+UseContainerSupport" -}}
+{{- $o = append $o (printf "-XX:MaxRAMPercentage=%.1f" (float64 .ctx.Values.jvm.maxRAMPercentage)) -}}
+{{- $o = append $o (printf "-XX:InitialRAMPercentage=%.1f" (float64 .ctx.Values.jvm.initialRAMPercentage)) -}}
+{{- if .ctx.Values.jvm.exitOnOutOfMemoryError -}}
+{{- $o = append $o "-XX:+ExitOnOutOfMemoryError" -}}
+{{- end -}}
+{{- join " " $o -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "kafka.jvmPerformanceOpts" -}}
+{{- if eq (include "kafka.imageVariant" .) "jvm" -}}
+{{- $o := list .Values.jvm.performanceOpts .Values.jvm.extraOpts -}}
+{{- $o | compact | join " " -}}
+{{- end -}}
+{{- end -}}
+
+{{/* 渲染成 Pod env 片段；broker 与 controller 各传各的 heapOpts */}}
+{{- define "kafka.jvmEnv" -}}
+{{- if eq (include "kafka.imageVariant" .ctx) "jvm" }}
+- name: KAFKA_HEAP_OPTS
+  value: {{ include "kafka.jvmHeapOpts" . | quote }}
+- name: KAFKA_JVM_PERFORMANCE_OPTS
+  value: {{ include "kafka.jvmPerformanceOpts" .ctx | quote }}
+{{- end }}
+{{- end -}}
+
+{{/* ---------------------------------------------------------------------------
   ServiceAccount 名称
 --------------------------------------------------------------------------- */}}
 {{- define "kafka.serviceAccountName" -}}

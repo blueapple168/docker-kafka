@@ -142,6 +142,114 @@ image:
 `CLUSTER_ID`）。Bitnami 的 kafka 镜像目录结构不同（`/opt/bitnami/kafka`、`KAFKA_CFG_*`），
 **不能直接替换**。
 
+## JVM 与内存：堆从 limit 推导，不写死 -Xmx
+
+容器里给 JVM 配堆，写 `-Xmx4g` 是最常见的错误做法 —— 它和 `resources.limits.memory`
+是两个互不知情的数字，改一个忘了另一个，结果要么浪费一半内存，要么被 OOMKill。
+本 chart 的做法是**只声明比例，绝对值交给 JVM 自己算**：
+
+```yaml
+jvm:
+  maxRAMPercentage: 75.0        # -XX:MaxRAMPercentage
+  initialRAMPercentage: 50.0    # -XX:InitialRAMPercentage
+  exitOnOutOfMemoryError: true  # -XX:+ExitOnOutOfMemoryError
+```
+
+渲染出来是：
+
+```
+KAFKA_HEAP_OPTS = -XX:+UseContainerSupport -XX:MaxRAMPercentage=75.0 -XX:InitialRAMPercentage=50.0 -XX:+ExitOnOutOfMemoryError
+```
+
+`broker.resources.limits.memory` 是 8Gi 时堆上限就是 6Gi，改成 16Gi 堆上限自动变 12Gi，
+**不需要动任何 JVM 参数**。
+
+> `helm --set` 不解析浮点：`--set jvm.maxRAMPercentage=75.0` 会当成**字符串**传进来
+> （`--set ...=75` 才是整数）。schema 里这两个字段同时接受数字与数字字符串，两种写法都
+> 能过；用 `-f values.yaml` 则完全不受影响。范围校验（`0 < pct <= 100`、`initial <= max`）
+> 在 `_validate.tpl` 里做，所以字符串形式也不会漏检。
+
+### 为什么不用模板算 `-Xmx`
+
+因为没必要。JDK 10 起 `UseContainerSupport` 默认开启，JVM 直接读 cgroup 的
+`memory.max`，`-XX:MaxRAMPercentage` 就是为容器设计的。反过来，在 Helm 里把
+`"8Gi"` 解析成 `6144M` 需要处理 `Gi/G/M/Ki` 各种写法，还得跟 JVM 的非堆开销对账，
+纯属给自己找 bug。
+
+**但有个前提**：limit 必须存在。没有 limit 时 JVM 看到的是**宿主机**内存，75% 会直接把
+节点撑爆。chart 的 `_validate.tpl` 强制每个容器都声明 `requests`/`limits`（cpu + memory
+四项齐全），所以这条漏不掉。
+
+### 75% 这个数字怎么来的
+
+JVM 除堆之外还要吃 Metaspace、Code Cache、直接内存、线程栈（Kafka 线程不少），
+Kafka 还重度依赖 OS 页缓存来加速读写。堆占满 limit 的结果就是：容器被 OOMKill，
+或者页缓存被挤到几乎为零、读写全走磁盘。
+
+| limit | 75% 堆上限 | 留给非堆 + 页缓存 | 评价 |
+| --- | --- | --- | --- |
+| 2Gi | 1.5Gi | 512Mi | 偏紧，非堆约 300Mi，页缓存只剩 200Mi |
+| 4Gi | 3Gi | 1Gi | 可用，小集群合适 |
+| 8Gi | 6Gi | 2Gi | **默认值**，均衡 |
+| 32Gi | 24Gi | 8Gi | 堆已经过大，G1 的停顿会变长；建议降到 50~60% 把内存让给页缓存 |
+
+大内存节点上「堆越大越好」是错的：Kafka 官方建议堆不要超过 6GB 量级，剩下的全给页缓存
+和 OS。所以 `maxRAMPercentage` 是**可以也应该按规格调**的，不是固定值。
+
+### `initialRAMPercentage` 的两个选择
+
+- **50%（默认）**：启动快、空闲时占用低，但 G1 会在 50%~75% 之间伸缩堆，伸缩触发
+  Full GC。适合开发/测试和小规格。
+- **等于 `maxRAMPercentage`**：堆一次到位，不再伸缩，等价于 Kafka 官方推荐的
+  `-Xms == -Xmx`。**生产建议这样设**，代价是 Pod 一启动就占满堆的物理内存。
+
+`initial > max` 会被 `_validate.tpl` 直接拒绝（JVM 自己也会报
+`Initial heap size set to a larger value than the maximum heap size`）。
+
+### 想固定堆怎么办
+
+`broker.heapOpts` / `controller.heapOpts` 是逃生口：填了就**完全替换**自动推导的结果。
+
+```yaml
+broker:
+  heapOpts: "-Xmx4g -Xms4g"   # 填了之后不再注入 MaxRAMPercentage
+```
+
+除非确实有「堆必须固定、不能随 limit 变」的理由，否则留空。
+
+### 顺带修掉的一个上游坑
+
+`kafka-run-class.sh` 自带一套 GC 默认值：
+
+```
+-server -XX:+UseG1GC -XX:MaxGCPauseMillis=20 -XX:InitiatingHeapOccupancyPercent=35 -XX:+ExplicitGCInvokesConcurrent
+```
+
+但它只在 `KAFKA_JVM_PERFORMANCE_OPTS` **为空**时才套用。而镜像的
+`docker/jvm/launch` 在 `exec kafka-server-start.sh` 之前，总会把这个变量拼成
+`"<原值> -XX:SharedArchiveFile=/opt/kafka/kafka.jsa"` —— 于是变量永远非空，
+上面那套默认值**被静默丢掉了**。GC 选择不受影响（JDK 9+ 默认就是 G1），但
+`MaxGCPauseMillis=20` 这些停顿目标确实没生效。
+
+chart 因此在 `jvm.performanceOpts` 里把整套显式写全，等于把上游本来的调优补回来。
+想改停顿目标就改这里，不用去 patch 镜像。
+
+### native 变体
+
+native 镜像是 GraalVM AOT 编译出的单个二进制（`/opt/kafka/kafka.Kafka`），**没有 JVM**，
+`docker/native/launch` 也不读 `KAFKA_HEAP_OPTS` / `KAFKA_JVM_PERFORMANCE_OPTS`。
+所以 `variant=native` 时 chart 一个 JVM 参数都不注入，`jvm.*` 与 `heapOpts` 全部忽略。
+
+### 核对实际生效的参数
+
+java 进程是容器里的 PID 1，不用装 `ps`：
+
+```bash
+kubectl -n middleware exec -it kafka-0 -- tr '\0' '\n' < /proc/1/cmdline | grep -E 'RAMPercentage|MaxGCPause'
+```
+
+能看到 `-XX:MaxRAMPercentage=75.0 -XX:InitialRAMPercentage=50.0 ...` 就说明注入生效了。
+
 ## 配置注入方式
 
 chart **不渲染 server.properties**。官方镜像的约定是：把所有配置写成 `KAFKA_<大写_下划线>`
@@ -508,11 +616,11 @@ kafka-broker.middleware.svc.cluster.local:9092
 | `kafka.extraEnv` | `[]` | 额外环境变量（两种角色都会带上） |
 | `controller.replicaCount` | `3` | controller 副本数，必须奇数 |
 | `controller.nodeIdBase` | `0` | controller 的 node.id 起始值 |
-| `controller.heapOpts` | `-Xmx1g -Xms1g` | controller 堆参数（native 忽略） |
+| `controller.heapOpts` | `""` | 堆参数覆盖项；留空 = 按 limit 百分比推导（native 忽略） |
 | `controller.persistence.size` | `10Gi` | controller 单节点容量 |
 | `broker.replicaCount` | `3` | broker 副本数（combined 模式下即 Pod 总数） |
 | `broker.nodeIdBase` | `100` | broker 的 node.id 起始值 |
-| `broker.heapOpts` | `-Xmx2g -Xms2g` | broker 堆参数（native 忽略） |
+| `broker.heapOpts` | `""` | 堆参数覆盖项；留空 = 按 limit 百分比推导（native 忽略） |
 | `broker.persistence.size` | `50Gi` | broker 单节点容量 |
 | `broker.service.port` | `9092` | 引导 Service 端口 |
 | `broker.external.enabled` | `false` | 开启集群外访问 |
@@ -537,6 +645,11 @@ kafka-broker.middleware.svc.cluster.local:9092
 | `tls.initImage` | `""` | 初始化容器镜像，留空复用主镜像 |
 | `tls.initResources` | `50m/64Mi → 200m/256Mi` | TLS 初始化容器资源，四项齐全 |
 | `cleanup.enabled` | `true` | 卸载时自动回收 PVC 与 cluster-id Secret |
+| `jvm.maxRAMPercentage` | `75.0` | 堆上限占容器 limit 的百分比，改 limit 即改堆 |
+| `jvm.initialRAMPercentage` | `50.0` | 初始堆占 limit 的百分比，须 ≤ 上一项；等于它可避免堆伸缩 Full GC |
+| `jvm.exitOnOutOfMemoryError` | `true` | 堆 OOM 直接退出，交给 kubelet 重启 |
+| `jvm.performanceOpts` | G1 + `MaxGCPauseMillis=20` … | 显式写全，补回被镜像 launch 脚本冲掉的默认值 |
+| `jvm.extraOpts` | `""` | 追加的 JVM 参数，例如堆转储开关 |
 
 ## 卸载清理
 
@@ -657,6 +770,16 @@ Hook Job —— **每一个**都同时给了 `requests` 与 `limits` 的 `cpu` /
 对应的 values 字段：`broker.resources` / `controller.resources` /
 `tls.initResources` / `cleanup.resources`。
 
+**11. 堆大小为什么用百分比而不是 `-Xmx`**
+
+`-Xmx` 和 `resources.limits.memory` 是两个互不知情的数字，改一个忘一个就是浪费内存
+或被 OOMKill。JDK 10 起 JVM 自己读 cgroup limit（`UseContainerSupport` 默认开启），
+所以 chart 只注入 `-XX:MaxRAMPercentage` / `-XX:InitialRAMPercentage`，堆自动跟着
+limit 走。副作用是 **limit 变成硬前提**：没有 limit 时 JVM 看到的是宿主机内存，
+75% 会直接撑爆节点 —— 这也正好和第 10 点互相咬合，资源校验保证了 limit 一定存在。
+
+另外 `heapOpts` 一旦非空就整体接管，百分比方案失效，所以默认留空。
+
 ## 已知限制
 
 - **只支持 Kafka 4.x**。默认配置里带 `share.coordinator.*`（4.0 新增），
@@ -681,6 +804,11 @@ Hook Job —— **每一个**都同时给了 `requests` 与 `limits` 的 `cpu` /
   之后改 values 不生效，必须走 `kafka-configs --alter`。
 - **不内置 exporter / UI**。需要监控与可视化请单独部署 kafka-exporter 与 kafka-ui，
   它们通过 `kafka-broker.<ns>.svc:9092` 接入即可。
+- **JVM 参数按"角色"统一，不能按 Pod 单独设**。同一角色下所有副本共用一份
+  `KAFKA_HEAP_OPTS`（百分比值本身随各自 limit 走，所以规格一致时行为一致）。
+  要让个别 Pod 用不同堆参数，只能拆成多个 release 或改 StatefulSet。
+- **native 变体拿不到任何 JVM 调优**。没有 JVM，`jvm.*` 与 `heapOpts` 全部忽略；
+  GraalVM 原生镜像的堆由镜像自身按 cgroup 管理，chart 无法介入。
 
 ## 与参考模板的差异
 

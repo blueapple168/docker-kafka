@@ -127,6 +127,24 @@
   {{- end -}}
 {{- end -}}
 
+{{- /* ---------------------------------------------------------------------
+     JVM 参数
+
+     堆是按容器 limit 的百分比算的（-XX:MaxRAMPercentage），所以百分比本身
+     必须是合法区间；initial > max 会让 JVM 启动直接报错。
+     只有 variant=jvm 才校验，native 变体根本不注入这些参数。
+--------------------------------------------------------------------- */ -}}
+{{- if eq (include "kafka.imageVariant" .) "jvm" -}}
+  {{- $maxPct := float64 .Values.jvm.maxRAMPercentage -}}
+  {{- $initPct := float64 .Values.jvm.initialRAMPercentage -}}
+  {{- if or (le $maxPct 0.0) (gt $maxPct 100.0) -}}
+    {{- fail (printf "\n[values 校验失败] jvm.maxRAMPercentage = %v 越界。\n该值表示堆上限占容器内存 limit 的百分比，必须在 (0, 100] 之间。\nKafka 还需要留出非堆内存与 OS 页缓存，实践上 50~80 比较合理。\n" .Values.jvm.maxRAMPercentage) -}}
+  {{- end -}}
+  {{- if or (le $initPct 0.0) (gt $initPct $maxPct) -}}
+    {{- fail (printf "\n[values 校验失败] jvm.initialRAMPercentage = %v 不合法。\n必须 > 0 且 <= jvm.maxRAMPercentage（当前 %v），否则 JVM 启动时会直接报\n「Initial heap size set to a larger value than the maximum heap size」。\n" .Values.jvm.initialRAMPercentage .Values.jvm.maxRAMPercentage) -}}
+  {{- end -}}
+{{- end -}}
+
 {{- /* 生成的名称长度（StatefulSet 名 + "-controller-headless" 后缀要能被 63 字符截断消化） */ -}}
 {{- $ctrlHeadless := include "kafka.controllerHeadlessName" . -}}
 {{- if gt (len $ctrlHeadless) 63 -}}

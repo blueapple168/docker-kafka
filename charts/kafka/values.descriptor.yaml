@@ -354,26 +354,76 @@ descriptors:
       - 'urn:alm:descriptor:description:en:Image convention is /var/lib/kafka/data; change only if the image differs'
       - 'urn:alm:descriptor:description:zh:镜像约定为 /var/lib/kafka/data，同时作为 log.dirs 与 PVC 挂载点。非必要不要修改'
 
+  - path: jvm.maxRAMPercentage
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:clusterConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:number'
+      - 'urn:alm:descriptor:com.tectonic.default:75.0'
+      - 'urn:alm:descriptor:label:en:Max Heap % of Limit'
+      - 'urn:alm:descriptor:label:zh:堆上限占 limit 百分比'
+      - 'urn:alm:descriptor:description:en:JVM reads the container cgroup limit itself (-XX:MaxRAMPercentage); no -Xmx needed'
+      - 'urn:alm:descriptor:description:zh:堆上限按容器内存 limit 的百分比自动推导（-XX:MaxRAMPercentage），改 limit 就改堆。Kafka 还要留非堆内存与页缓存，50~80 比较合理'
+
+  - path: jvm.initialRAMPercentage
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:clusterConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:number'
+      - 'urn:alm:descriptor:com.tectonic.default:50.0'
+      - 'urn:alm:descriptor:label:en:Initial Heap % of Limit'
+      - 'urn:alm:descriptor:label:zh:初始堆占 limit 百分比'
+      - 'urn:alm:descriptor:description:en:Must be <= Max Heap %. Setting it equal to Max avoids heap resize Full GCs'
+      - 'urn:alm:descriptor:description:zh:必须 <= 上面的上限百分比。设成与上限相同可避免堆伸缩触发的 Full GC（Kafka 官方建议 -Xms == -Xmx）'
+
+  - path: jvm.exitOnOutOfMemoryError
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:clusterConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:booleanSwitch'
+      - 'urn:alm:descriptor:com.tectonic.default:true'
+      - 'urn:alm:descriptor:label:en:Exit on OOM'
+      - 'urn:alm:descriptor:label:zh:堆 OOM 时退出进程'
+      - 'urn:alm:descriptor:description:en:Fail fast and let kubelet restart, instead of serving traffic with a corrupted heap'
+      - 'urn:alm:descriptor:description:zh:开启后堆 OOM 直接退出，交给 kubelet 重启；比留一个内存已错乱的 broker 继续接流量更安全'
+
+  - path: jvm.performanceOpts
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:clusterConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:-XX:+UseG1GC -XX:MaxGCPauseMillis=20 -XX:InitiatingHeapOccupancyPercent=35 -XX:+ExplicitGCInvokesConcurrent -Djava.awt.headless=true'
+      - 'urn:alm:descriptor:label:en:JVM Performance Options'
+      - 'urn:alm:descriptor:label:zh:JVM GC / 运行时参数'
+      - 'urn:alm:descriptor:description:en:Set explicitly because the image launch script always overrides KAFKA_JVM_PERFORMANCE_OPTS, dropping kafka-run-class.sh defaults'
+      - 'urn:alm:descriptor:description:zh:镜像的 launch 脚本总会把 KAFKA_JVM_PERFORMANCE_OPTS 拼成非空，导致 kafka-run-class.sh 自带的默认值被静默丢弃，故在此显式写全'
+
+  - path: jvm.extraOpts
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:clusterConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:'
+      - 'urn:alm:descriptor:label:en:Extra JVM Options'
+      - 'urn:alm:descriptor:label:zh:追加 JVM 参数'
+      - 'urn:alm:descriptor:description:en:Appended after performance options, e.g. -XX:+HeapDumpOnOutOfMemoryError'
+      - 'urn:alm:descriptor:description:zh:拼在 GC 参数之后，例如 -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/var/lib/kafka/data'
+
   - path: broker.heapOpts
     x-descriptors:
       - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:clusterConfiguration'
       - 'urn:alm:descriptor:com.tectonic.ui:text'
-      - 'urn:alm:descriptor:com.tectonic.default:-Xmx2g -Xms2g'
-      - 'urn:alm:descriptor:label:en:Broker Heap'
-      - 'urn:alm:descriptor:label:zh:broker 堆参数'
-      - 'urn:alm:descriptor:description:en:JVM heap; ignored by the native variant'
-      - 'urn:alm:descriptor:description:zh:JVM 堆参数（KAFKA_HEAP_OPTS）。native 变体没有 JVM，该值被忽略。建议堆大小不超过内存 limit 的 60%，剩余留给页缓存'
+      - 'urn:alm:descriptor:com.tectonic.default:'
+      - 'urn:alm:descriptor:label:en:Broker Heap Override'
+      - 'urn:alm:descriptor:label:zh:broker 堆参数覆盖'
+      - 'urn:alm:descriptor:description:en:Leave empty to derive from the container limit (recommended). Non-empty replaces the auto value entirely'
+      - 'urn:alm:descriptor:description:zh:留空 = 按容器 limit 百分比自动推导（推荐）。填了则完全替换自动推导结果（形如 -Xmx2g -Xms2g），不再注入 MaxRAMPercentage。native 变体忽略'
 
   - path: controller.heapOpts
     x-descriptors:
       - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:clusterConfiguration'
       - 'urn:alm:descriptor:com.tectonic.ui:text'
-      - 'urn:alm:descriptor:com.tectonic.default:-Xmx1g -Xms1g'
+      - 'urn:alm:descriptor:com.tectonic.default:'
       - 'urn:alm:descriptor:com.tectonic.ui:fieldDependency:mode:separated'
-      - 'urn:alm:descriptor:label:en:Controller Heap'
-      - 'urn:alm:descriptor:label:zh:controller 堆参数'
-      - 'urn:alm:descriptor:description:en:JVM heap for controllers; ignored by the native variant'
-      - 'urn:alm:descriptor:description:zh:controller 的 JVM 堆参数。native 变体忽略'
+      - 'urn:alm:descriptor:label:en:Controller Heap Override'
+      - 'urn:alm:descriptor:label:zh:controller 堆参数覆盖'
+      - 'urn:alm:descriptor:description:en:Leave empty to derive from the container limit (recommended)'
+      - 'urn:alm:descriptor:description:zh:留空 = 按 controller 容器 limit 百分比自动推导（推荐）。填了则完全替换自动推导结果。native 变体忽略'
 
   - path: broker.resources
     displayName: 'Broker Resource Requirements'

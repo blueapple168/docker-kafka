@@ -184,10 +184,8 @@ spec:
               value: {{ include "kafka.controllerQuorumVoters" . | quote }}
             - name: KAFKA_LOG_DIRS
               value: {{ .Values.kafka.logDirs | quote }}
-            {{- with .Values.broker.heapOpts }}
-            - name: KAFKA_HEAP_OPTS
-              value: {{ . | quote }}
-            {{- end }}
+            {{- /* JVM 堆按 broker.resources.limits.memory 百分比推导，见 _helpers.tpl */}}
+            {{- include "kafka.jvmEnv" (dict "ctx" . "heapOpts" .Values.broker.heapOpts) | nindent 12 }}
             {{- /*
               SCRAM 凭据的声明式引导：只在「combined 模式 + SASL + 非 PLAIN」时注入。
               STORAGE_FORMAT_ARGS 不带 KAFKA_ 前缀，镜像不会把它当成 server.properties，

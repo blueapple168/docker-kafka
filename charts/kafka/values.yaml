@@ -77,6 +77,44 @@ image:
   pullSecrets: []
 
 # ============================================================================
+# JVM 参数（只对 variant=jvm 生效；native 变体没有 JVM，整段被忽略）
+#
+# 核心原则：堆大小从容器 limit 推导，不写死 -Xmx。
+#   JVM（JDK 10+，本镜像为 Temurin 25）默认开启 UseContainerSupport，
+#   自己读 cgroup 的 memory limit，所以 -XX:MaxRAMPercentage 天然跟着
+#   broker.resources.limits.memory / controller.resources.limits.memory 走：
+#   改 limit 就改了堆，模板里不需要解析 "4Gi" 这类字符串。
+#
+#   ⚠️ 前提是 limit 必须存在。没有 limit 时 JVM 会按**宿主机**内存算百分比，
+#      堆会直接撑爆节点。chart 的 _validate.tpl 已经强制要求每个容器都声明
+#      requests/limits，所以这条不会被漏掉。
+# ============================================================================
+jvm:
+  # -- 堆上限占容器内存 limit 的百分比（-XX:MaxRAMPercentage）。
+  #    75% 是「留够非堆 + 页缓存」的经验值：JVM 除堆之外还要吃 Metaspace、
+  #    Code Cache、直接内存、线程栈，Kafka 还依赖 OS 页缓存做读写加速，
+  #    所以不能把 limit 全给堆。内存越大的节点越该往下调（页缓存更重要）。
+  maxRAMPercentage: 75.0
+  # -- 初始堆占 limit 的百分比（-XX:InitialRAMPercentage）。
+  #    注意：G1 会在 initial ~ max 之间动态伸缩堆，伸缩会触发 Full GC。
+  #    Kafka 官方建议 -Xms == -Xmx，想彻底避免伸缩就把它设成和上面一样（75.0）。
+  initialRAMPercentage: 50.0
+  # -- 堆 OOM 时直接退出进程（-XX:+ExitOnOutOfMemoryError），交给 kubelet 重启。
+  #    比留一个内存已经错乱、还在接流量的 broker 更安全。
+  exitOnOutOfMemoryError: true
+  # -- Kafka 推荐的 GC / 运行时参数。
+  #    为什么要显式写：镜像的 docker/jvm/launch 在启动 kafka-server-start.sh 前
+  #    总会把 KAFKA_JVM_PERFORMANCE_OPTS 拼成 "<原值> -XX:SharedArchiveFile=..."，
+  #    变量因此永远非空；而 bin/kafka-run-class.sh 只在它为空时才套用自带的默认值
+  #    （-XX:+UseG1GC -XX:MaxGCPauseMillis=20 -XX:InitiatingHeapOccupancyPercent=35
+  #     -XX:+ExplicitGCInvokesConcurrent），默认值实际上被静默丢掉了。
+  #    在这里写全，等于把上游本来的调优补回来。留空则完全交给镜像默认值。
+  performanceOpts: "-XX:+UseG1GC -XX:MaxGCPauseMillis=20 -XX:InitiatingHeapOccupancyPercent=35 -XX:+ExplicitGCInvokesConcurrent -Djava.awt.headless=true"
+  # -- 追加的自定义 JVM 参数，拼在 performanceOpts 后面，例如
+  #    "-XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/var/lib/kafka/data"
+  extraOpts: ""
+
+# ============================================================================
 # Kafka 通用参数（两种部署形态共用）
 # ============================================================================
 kafka:
@@ -294,8 +332,10 @@ controller:
   replicaCount: 3
   # -- node.id 起始值，第 i 个 Pod 的 node.id = nodeIdBase + i
   nodeIdBase: 0
-  # -- JVM 堆参数（native 变体没有 JVM，该值被忽略）
-  heapOpts: "-Xmx1g -Xms1g"
+  # -- 堆参数覆盖项。**留空 = 按容器 limit 百分比自动推导**（推荐，见顶部 jvm 段）；
+  #    填了则完全替换自动推导的结果（形如 "-Xmx2g -Xms2g"），不再注入 MaxRAMPercentage。
+  #    只有确实需要固定堆、不接受随 limit 变化时才用；native 变体忽略此值。
+  heapOpts: ""
   persistence:
     # -- 是否使用 PVC；false 时用 emptyDir（仅测试）
     enabled: true
@@ -335,8 +375,10 @@ broker:
   # -- node.id 起始值，第 i 个 Pod 的 node.id = nodeIdBase + i。
   #    separated 模式下必须与 controller.nodeIdBase 错开，默认 100 起。
   nodeIdBase: 100
-  # -- JVM 堆参数（native 变体没有 JVM，该值被忽略）
-  heapOpts: "-Xmx2g -Xms2g"
+  # -- 堆参数覆盖项。**留空 = 按容器 limit 百分比自动推导**（推荐，见顶部 jvm 段）；
+  #    填了则完全替换自动推导的结果（形如 "-Xmx1g -Xms1g"），不再注入 MaxRAMPercentage。
+  #    controller 只跑元数据日志与选主，堆需求远小于 broker。
+  heapOpts: ""
   persistence:
     # -- 是否使用 PVC；false 时用 emptyDir（仅测试）
     enabled: true

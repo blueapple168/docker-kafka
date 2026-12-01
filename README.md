@@ -155,6 +155,12 @@ chart 只依赖镜像的 `KAFKA_*` 环境变量与 `CLUSTER_ID` 约定，因此 
 可以随时切换（`--set image.variant=native`）。完整参数与设计说明见
 [charts/kafka/README.md](charts/kafka/README.md)。
 
+JVM 堆不写死 `-Xmx`：chart 只注入 `-XX:MaxRAMPercentage=75.0 -XX:InitialRAMPercentage=50.0`，
+由 JVM 自己读容器 cgroup limit，改 `resources.limits.memory` 堆就跟着变
+（8Gi limit → 6Gi 堆上限）。这也是镜像的一个隐性坑的补丁 —— 镜像的 `launch` 脚本会把
+`KAFKA_JVM_PERFORMANCE_OPTS` 拼成非空，使 `kafka-run-class.sh` 自带的 G1 调优默认值失效，
+chart 因此在 `jvm.performanceOpts` 里显式写全。细节见 chart README 的「JVM 与内存」。
+
 ---
 
 ## 四、镜像设计要点
