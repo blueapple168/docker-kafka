@@ -136,10 +136,19 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{/* ---------------------------------------------------------------------------
   JVM 参数
 
-  核心原则：堆大小从容器 limit 推导，不写死 -Xmx。
+  堆大小从容器 limit 推导，不写死 -Xmx，但**有绝对上限**。
+
+  为什么不只用百分比：
+  Kafka 官方（kafka.apache.org/44/operations/java-version）给的是
+  "-Xmx6g -Xms6g"，Confluent 生产指南说"堆不需要超过 6GB，32GB 机器上文件
+  系统缓存可达 28-30GB"，Strimzi 的默认值是"可用内存的 50%，上限 5GB"。
+  三家一致：堆有绝对上限，剩下的全留给 OS 页缓存。
+  而 -XX:MaxRAMPercentage 表达不了"不超过 6GB"——limit 32Gi 时 50% 就是 16Gi。
+  所以这里做 min(百分比 × limit, maxHeap)：没触顶用百分比，触顶改用
+  -Xmx/-Xms 固定值（这也是官方 -Xms == -Xmx 的写法）。
+
   - JVM（JDK 10+，本镜像为 Temurin 25）默认开启 UseContainerSupport，自己读
-    cgroup 的 memory limit，所以 -XX:MaxRAMPercentage 天然跟着
-    resources.limits.memory 走，模板里不需要解析 "4Gi" 这种字符串。
+    cgroup 的 memory limit，所以百分比天然跟着 resources.limits.memory 走。
   - 也正因为如此 limits.memory 必须存在：没有 limit 时 JVM 按宿主机内存算
     百分比，堆会撑爆节点。这条由 _validate.tpl 的资源校验兜底。
   - native 变体没有 JVM（GraalVM AOT 二进制），这里一律不注入。
@@ -147,29 +156,72 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
   为什么还要显式给 performanceOpts：
   镜像的 docker/jvm/launch 在 exec kafka-server-start.sh 之前，总会把
   KAFKA_JVM_PERFORMANCE_OPTS 拼成 "<原值> -XX:SharedArchiveFile=..."，变量
-  因此永远非空；而 bin/kafka-run-class.sh 只在它为空时才套用自带的
-  "-XX:+UseG1GC -XX:MaxGCPauseMillis=20 -XX:InitiatingHeapOccupancyPercent=35
-   -XX:+ExplicitGCInvokesConcurrent"，默认值实际被静默丢掉了。
-  这里显式写全，等于把上游本来的调优补回来。
+  因此永远非空；而 bin/kafka-run-class.sh 只在它为空时才套用自带的默认值，
+  默认值实际被静默丢掉了。这里按官方 java-version 页的基线显式写全。
 --------------------------------------------------------------------------- */}}
 {{- define "kafka.imageVariant" -}}
 {{- .Values.image.variant | default "jvm" -}}
 {{- end -}}
 
 {{/*
+  Kubernetes 内存数量 → MiB 整数。
+  支持 8Gi / 8192Mi / 512Ki / 8G / 8000M / 纯字节数；无法识别返回 0。
+  只用于"要不要触顶"这一个比较，精度要求不高（向下取整）。
+*/}}
+{{- define "kafka.memoryToMi" -}}
+{{- $s := toString . | trim -}}
+{{- $num := regexFind "^[0-9]+(\\.[0-9]+)?" $s -}}
+{{- $suf := regexFind "[A-Za-z]+$" $s -}}
+{{- $mul := 0.0 -}}
+{{- if eq $suf "" -}}
+{{- $mul = 0.00000095367431640625 -}}
+{{- else if eq $suf "Ki" -}}
+{{- $mul = 0.0009765625 -}}
+{{- else if eq $suf "Mi" -}}
+{{- $mul = 1.0 -}}
+{{- else if eq $suf "Gi" -}}
+{{- $mul = 1024.0 -}}
+{{- else if eq $suf "Ti" -}}
+{{- $mul = 1048576.0 -}}
+{{- else if eq $suf "k" -}}
+{{- $mul = 0.00095367431640625 -}}
+{{- else if eq $suf "M" -}}
+{{- $mul = 0.95367431640625 -}}
+{{- else if eq $suf "G" -}}
+{{- $mul = 953.67431640625 -}}
+{{- else if eq $suf "T" -}}
+{{- $mul = 953674.31640625 -}}
+{{- end -}}
+{{- int (mulf (float64 $num) $mul) -}}
+{{- end -}}
+
+{{/*
   堆参数。
-  参数：ctx = 根上下文，heapOpts = 该角色的覆盖项（broker / controller 各一份）。
-  heapOpts 非空 → 原样使用（老写法保留兼容）；否则按 limit 百分比推导。
+  参数：ctx = 根上下文，heapOpts = 该角色的覆盖项，limit = 该角色的内存 limit。
+  优先级：heapOpts（逃生口）> min(百分比 × limit, maxHeap) > 纯百分比。
 */}}
 {{- define "kafka.jvmHeapOpts" -}}
 {{- if eq (include "kafka.imageVariant" .ctx) "jvm" -}}
 {{- if .heapOpts -}}
 {{- .heapOpts -}}
 {{- else -}}
+{{- $c := .ctx -}}
+{{- $pct := float64 $c.Values.jvm.maxRAMPercentage -}}
+{{- $limMi := int (include "kafka.memoryToMi" (toString .limit)) -}}
+{{- $capMi := 0 -}}
+{{- if $c.Values.jvm.maxHeap -}}
+{{- $capMi = int (include "kafka.memoryToMi" (toString $c.Values.jvm.maxHeap)) -}}
+{{- end -}}
+{{- $byPct := int (mulf (float64 $limMi) (divf $pct 100.0)) -}}
 {{- $o := list "-XX:+UseContainerSupport" -}}
-{{- $o = append $o (printf "-XX:MaxRAMPercentage=%.1f" (float64 .ctx.Values.jvm.maxRAMPercentage)) -}}
-{{- $o = append $o (printf "-XX:InitialRAMPercentage=%.1f" (float64 .ctx.Values.jvm.initialRAMPercentage)) -}}
-{{- if .ctx.Values.jvm.exitOnOutOfMemoryError -}}
+{{- if and (gt $capMi 0) (gt $byPct $capMi) -}}
+{{- $o = append $o (printf "-Xmx%dm" $capMi) -}}
+{{- $o = append $o (printf "-Xms%dm" $capMi) -}}
+{{- else -}}
+{{- $o = append $o (printf "-XX:MaxRAMPercentage=%.1f" $pct) -}}
+{{- $o = append $o (printf "-XX:InitialRAMPercentage=%.1f" (float64 $c.Values.jvm.initialRAMPercentage)) -}}
+{{- end -}}
+{{- if $c.Values.jvm.exitOnOutOfMemoryError -}}
 {{- $o = append $o "-XX:+ExitOnOutOfMemoryError" -}}
 {{- end -}}
 {{- join " " $o -}}
@@ -184,7 +236,7 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 {{- end -}}
 
-{{/* 渲染成 Pod env 片段；broker 与 controller 各传各的 heapOpts */}}
+{{/* 渲染成 Pod env 片段；broker 与 controller 各传各的 heapOpts 与 limit */}}
 {{- define "kafka.jvmEnv" -}}
 {{- if eq (include "kafka.imageVariant" .ctx) "jvm" }}
 - name: KAFKA_HEAP_OPTS
@@ -192,6 +244,59 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 - name: KAFKA_JVM_PERFORMANCE_OPTS
   value: {{ include "kafka.jvmPerformanceOpts" .ctx | quote }}
 {{- end }}
+{{- end -}}
+
+{{/*
+  metadata.version 的独立 env。
+  刻意不放进 kafka.configEnv：那份配置只注入 broker，而 KRaft 下元数据版本是
+  由 controller 在首次初始化元数据日志时决定的，只给 broker 设等于没设。
+*/}}
+{{- define "kafka.metadataVersionEnv" -}}
+{{- if .Values.kafka.metadataVersion }}
+- name: KAFKA_METADATA_VERSION
+  value: {{ .Values.kafka.metadataVersion | quote }}
+{{- end }}
+{{- end -}}
+
+{{/* ---------------------------------------------------------------------------
+  机架感知（rack awareness）
+
+  两件事必须分开看：
+  1) 拓扑打散（topologySpreadConstraints）—— 保证 broker / controller 落到
+     不同可用区。这只解决"挂一个区不会全挂"的可用性问题，**不改变 Kafka 的
+     副本摆放**：broker.rack 没设时，Kafka 认为所有节点在同一机架，一个分区
+     的多个副本仍可能挤在同一个区，那个区一挂就丢数据。
+  2) broker.rack —— 才是让 Kafka 把副本跨机架摆的关键。
+
+  难点在于一个 StatefulSet 的所有 Pod 共用同一份模板，env 值没法按 Pod 变。
+  唯一正确的做法是在启动时读所在 Node 的标签：这需要 ClusterRole(nodes get)，
+  所以 rackAwareness.readNodeLabel 默认关闭，由使用者显式开启。
+--------------------------------------------------------------------------- */}}
+{{- define "kafka.rackSpread" -}}
+maxSkew: 1
+topologyKey: {{ .ctx.Values.rackAwareness.topologyKey }}
+whenUnsatisfiable: {{ .ctx.Values.rackAwareness.whenUnsatisfiable | default "DoNotSchedule" }}
+labelSelector:
+  matchLabels:
+    app.kubernetes.io/name: {{ include "kafka.name" .ctx }}
+    app.kubernetes.io/instance: {{ .ctx.Release.Name }}
+    app.kubernetes.io/component: {{ .component }}
+{{- end -}}
+
+{{- define "kafka.rackEnv" -}}
+{{- if and .Values.rackAwareness.topologyKey .Values.rackAwareness.readNodeLabel }}
+- name: POD_NODE
+  valueFrom:
+    fieldRef:
+      apiVersion: v1
+      fieldPath: spec.nodeName
+- name: RACK_TOPOLOGY_KEY
+  value: {{ .Values.rackAwareness.topologyKey | quote }}
+{{- end }}
+{{- end -}}
+
+{{- define "kafka.rackNodeReaderName" -}}
+{{- printf "%s-node-reader" (include "kafka.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
 {{/* ---------------------------------------------------------------------------
@@ -495,6 +600,7 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- $isr := min 2 $count -}}
 {{- $defaults := dict
       "num.partitions" "3"
+      "auto.create.topics.enable" "false"
       "default.replication.factor" (toString $rf)
       "min.insync.replicas" (toString $isr)
       "offsets.topic.replication.factor" (toString $rf)

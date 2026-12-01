@@ -1,0 +1,39 @@
+{{- if and .Values.rackAwareness.topologyKey .Values.rackAwareness.readNodeLabel }}
+{{- $name := include "kafka.rackNodeReaderName" . -}}
+{{- $ns := .Release.Namespace -}}
+{{- $sa := include "kafka.serviceAccountName" . -}}
+{{/*
+  机架感知所需的只读权限
+  ----------------------
+  broker 的启动脚本要读自己所在 Node 的标签（例如 topology.kubernetes.io/zone）
+  才能算出 broker.rack。Node 是集群级资源，只能靠 ClusterRole 授权。
+
+  刻意只给 nodes 的 get：不给 list/watch，也不碰任何命名空间内资源。
+  这段只在 rackAwareness.readNodeLabel=true 时渲染，默认不创建任何集群级对象。
+*/}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "kafka.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "kafka.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $sa }}
+    namespace: {{ $ns | quote }}
+{{- end }}

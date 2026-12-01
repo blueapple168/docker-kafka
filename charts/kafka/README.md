@@ -142,66 +142,71 @@ image:
 `CLUSTER_ID`）。Bitnami 的 kafka 镜像目录结构不同（`/opt/bitnami/kafka`、`KAFKA_CFG_*`），
 **不能直接替换**。
 
-## JVM 与内存：堆从 limit 推导，不写死 -Xmx
+## JVM 与内存：堆 = min(limit × 比例, 绝对上限)
 
 容器里给 JVM 配堆，写 `-Xmx4g` 是最常见的错误做法 —— 它和 `resources.limits.memory`
 是两个互不知情的数字，改一个忘了另一个，结果要么浪费一半内存，要么被 OOMKill。
-本 chart 的做法是**只声明比例，绝对值交给 JVM 自己算**：
+但**只用百分比也是错的**：`-XX:MaxRAMPercentage` 表达不了"不超过 6 GB"，
+limit 给到 32Gi 时 50% 就是 16Gi，OS 页缓存被挤光，读写全落盘。
+
+所以 chart 做的是两级推导：
 
 ```yaml
 jvm:
-  maxRAMPercentage: 75.0        # -XX:MaxRAMPercentage
-  initialRAMPercentage: 50.0    # -XX:InitialRAMPercentage
-  exitOnOutOfMemoryError: true  # -XX:+ExitOnOutOfMemoryError
+  maxRAMPercentage: 50.0        # 第一级：占 limit 的比例
+  initialRAMPercentage: 50.0
+  maxHeap: "6Gi"                # 第二级：绝对上限
+  exitOnOutOfMemoryError: true
 ```
 
-渲染出来是：
+| broker limit | 50% 算出来 | 实际下发 |
+| --- | --- | --- |
+| 4Gi | 2Gi | `-XX:MaxRAMPercentage=50.0 -XX:InitialRAMPercentage=50.0` |
+| 8Gi | 4Gi | 同上 |
+| 12Gi | 6Gi | 同上（正好等于上限，不算触顶） |
+| 16Gi | 8Gi | `-Xmx6144m -Xms6144m`（触顶，改用固定值） |
+| 32Gi | 16Gi | `-Xmx6144m -Xms6144m` |
 
-```
-KAFKA_HEAP_OPTS = -XX:+UseContainerSupport -XX:MaxRAMPercentage=75.0 -XX:InitialRAMPercentage=50.0 -XX:+ExitOnOutOfMemoryError
-```
+改 `resources.limits.memory` 堆就跟着变，**不需要动任何 JVM 参数**。
 
-`broker.resources.limits.memory` 是 8Gi 时堆上限就是 6Gi，改成 16Gi 堆上限自动变 12Gi，
-**不需要动任何 JVM 参数**。
+### 为什么是 50% 和 6 GB
 
-> `helm --set` 不解析浮点：`--set jvm.maxRAMPercentage=75.0` 会当成**字符串**传进来
-> （`--set ...=75` 才是整数）。schema 里这两个字段同时接受数字与数字字符串，两种写法都
-> 能过；用 `-f values.yaml` 则完全不受影响。范围校验（`0 < pct <= 100`、`initial <= max`）
-> 在 `_validate.tpl` 里做，所以字符串形式也不会漏检。
+三个一手来源指向同一个结论：
 
-### 为什么不用模板算 `-Xmx`
-
-因为没必要。JDK 10 起 `UseContainerSupport` 默认开启，JVM 直接读 cgroup 的
-`memory.max`，`-XX:MaxRAMPercentage` 就是为容器设计的。反过来，在 Helm 里把
-`"8Gi"` 解析成 `6144M` 需要处理 `Gi/G/M/Ki` 各种写法，还得跟 JVM 的非堆开销对账，
-纯属给自己找 bug。
-
-**但有个前提**：limit 必须存在。没有 limit 时 JVM 看到的是**宿主机**内存，75% 会直接把
-节点撑爆。chart 的 `_validate.tpl` 强制每个容器都声明 `requests`/`limits`（cpu + memory
-四项齐全），所以这条漏不掉。
-
-### 75% 这个数字怎么来的
+| 来源 | 说法 |
+| --- | --- |
+| [Apache Kafka 官方 java-version 页](https://kafka.apache.org/44/operations/java-version) | 推荐参数直接写死 `-Xmx6g -Xms6g` |
+| [Confluent 生产部署指南](https://docs.confluent.io/platform/current/kafka/deployment.html) | "堆不需要超过 6 GB，32 GB 机器上文件系统缓存可达 28–30 GB" |
+| [Strimzi 文档](https://strimzi.io/docs/operators/latest/full/configuring) | Kafka 默认堆 = 可用内存的 **50%**，**上限 5 GB**；并警告"做大量磁盘 I/O 的容器，request 应显著高于 JVM 实际占用" |
 
 JVM 除堆之外还要吃 Metaspace、Code Cache、直接内存、线程栈（Kafka 线程不少），
-Kafka 还重度依赖 OS 页缓存来加速读写。堆占满 limit 的结果就是：容器被 OOMKill，
-或者页缓存被挤到几乎为零、读写全走磁盘。
+Kafka 更重度依赖 OS 页缓存来加速读写。堆占满 limit 的结果就是被 OOMKill，
+或者页缓存被挤到接近零。
 
-| limit | 75% 堆上限 | 留给非堆 + 页缓存 | 评价 |
+| limit | 50% 堆 | 留给非堆 + 页缓存 | 评价 |
 | --- | --- | --- | --- |
-| 2Gi | 1.5Gi | 512Mi | 偏紧，非堆约 300Mi，页缓存只剩 200Mi |
-| 4Gi | 3Gi | 1Gi | 可用，小集群合适 |
-| 8Gi | 6Gi | 2Gi | **默认值**，均衡 |
-| 32Gi | 24Gi | 8Gi | 堆已经过大，G1 的停顿会变长；建议降到 50~60% 把内存让给页缓存 |
+| 2Gi | 1Gi | 1Gi | 偏紧，非堆约 300Mi |
+| 4Gi | 2Gi | 2Gi | 小集群合适 |
+| 8Gi | 4Gi | 4Gi | **默认值**，均衡 |
+| 16Gi | 8Gi → 封顶 6Gi | 10Gi | 封顶开始生效 |
+| 32Gi | 16Gi → 封顶 6Gi | 26Gi | 页缓存充裕 |
 
-大内存节点上「堆越大越好」是错的：Kafka 官方建议堆不要超过 6GB 量级，剩下的全给页缓存
-和 OS。所以 `maxRAMPercentage` 是**可以也应该按规格调**的，不是固定值。
+`maxHeap` 留空就是不封顶（只按百分比）。除非你确认节点上除了 Kafka 没别的东西，
+否则不建议留空。
 
-### `initialRAMPercentage` 的两个选择
+### 为什么 `-Xmx` 要换算成 `m`
 
-- **50%（默认）**：启动快、空闲时占用低，但 G1 会在 50%~75% 之间伸缩堆，伸缩触发
-  Full GC。适合开发/测试和小规格。
-- **等于 `maxRAMPercentage`**：堆一次到位，不再伸缩，等价于 Kafka 官方推荐的
-  `-Xms == -Xmx`。**生产建议这样设**，代价是 Pod 一启动就占满堆的物理内存。
+JVM 只认 `k/K/m/M/g/G` 和纯字节数，**不认 `Gi`**（Strimzi 文档专门强调过这点：
+`Gi is not a valid unit suffix`）。而 Kubernetes 的 limit 用 `Gi`。
+所以 `jvm.maxHeap: 6Gi` 内部会先换算成 MiB，再以 `-Xmx6144m` 形式下发。
+你填 `6144Mi` / `6G` / `6144M` 都一样，只有写错（例如 `6GB`）会在渲染阶段被拦下来。
+
+### 为什么触顶时 `initialRAMPercentage` 失效
+
+触顶后堆是固定值，`-Xms` 直接等于 `-Xmx` —— 这正好是 Kafka 官方推荐的写法，
+启动后不再分配堆内存。没触顶时，`initial < max` 会让 G1 在两者之间伸缩堆，
+伸缩会触发 Full GC；想彻底避免就把 `initialRAMPercentage` 设成和 `maxRAMPercentage` 相同
+（默认值已经相同）。
 
 `initial > max` 会被 `_validate.tpl` 直接拒绝（JVM 自己也会报
 `Initial heap size set to a larger value than the maximum heap size`）。
@@ -212,27 +217,44 @@ Kafka 还重度依赖 OS 页缓存来加速读写。堆占满 limit 的结果就
 
 ```yaml
 broker:
-  heapOpts: "-Xmx4g -Xms4g"   # 填了之后不再注入 MaxRAMPercentage
+  heapOpts: "-Xmx4g -Xms4g"   # 填了之后不再注入 MaxRAMPercentage，也不再受 maxHeap 约束
 ```
 
 除非确实有「堆必须固定、不能随 limit 变」的理由，否则留空。
 
 ### 顺带修掉的一个上游坑
 
-`kafka-run-class.sh` 自带一套 GC 默认值：
+`kafka-run-class.sh` 自带一套 GC 默认值，但它只在 `KAFKA_JVM_PERFORMANCE_OPTS`
+**为空**时才套用。而镜像的 `docker/jvm/launch` 在 `exec kafka-server-start.sh` 之前，
+总会把这个变量拼成 `"<原值> -XX:SharedArchiveFile=/opt/kafka/kafka.jsa"` ——
+于是变量永远非空，那套默认值**被静默丢掉了**。
+
+chart 因此在 `jvm.performanceOpts` 里按官方基线显式写全：
 
 ```
--server -XX:+UseG1GC -XX:MaxGCPauseMillis=20 -XX:InitiatingHeapOccupancyPercent=35 -XX:+ExplicitGCInvokesConcurrent
+-XX:+UseG1GC -XX:MaxGCPauseMillis=20 -XX:InitiatingHeapOccupancyPercent=35
+-XX:+ExplicitGCInvokesConcurrent -XX:MetaspaceSize=96m -XX:G1HeapRegionSize=16M
+-XX:MinMetaspaceFreeRatio=50 -XX:MaxMetaspaceFreeRatio=80 -Djava.awt.headless=true
 ```
 
-但它只在 `KAFKA_JVM_PERFORMANCE_OPTS` **为空**时才套用。而镜像的
-`docker/jvm/launch` 在 `exec kafka-server-start.sh` 之前，总会把这个变量拼成
-`"<原值> -XX:SharedArchiveFile=/opt/kafka/kafka.jsa"` —— 于是变量永远非空，
-上面那套默认值**被静默丢掉了**。GC 选择不受影响（JDK 9+ 默认就是 G1），但
-`MaxGCPauseMillis=20` 这些停顿目标确实没生效。
+### 不要抄别的镜像的 `JAVA_OPTS`
 
-chart 因此在 `jvm.performanceOpts` 里把整套显式写全，等于把上游本来的调优补回来。
-想改停顿目标就改这里，不用去 patch 镜像。
+本镜像的 `kafka-run-class.sh` 只认 `KAFKA_HEAP_OPTS` / `KAFKA_JVM_PERFORMANCE_OPTS` /
+`KAFKA_OPTS` / `KAFKA_JMX_OPTS` / `KAFKA_GC_LOG_OPTS`，**`JAVA_OPTS` 完全不会被读取**。
+网上流传的那一套抄进来等于没写，其中几条本身也是多余的：
+
+| 参数 | 结论 |
+| --- | --- |
+| `-XX:+UseContainerSupport` | 已在默认值里 |
+| `-XX:MaxRAMPercentage=80.0` | 不采用。Kafka 堆有 5–6 GB 上限，80% 会挤掉页缓存 |
+| `-Djava.security.egd=file:/dev/./urandom` | JDK 9+ 的 `SecureRandom` 已走 `getrandom()`，不再用 egd；`/./` 是 JDK 8 时代绕 bug 的写法，纯死代码 |
+| `-Dsun.jnu.encoding=UTF-8` | **无效**。它是只读属性，由 locale 决定，命令行设置会被忽略（可用 `-XshowSettings:properties` 自证） |
+| `-Dfile.encoding=UTF-8` | JDK 18+（JEP 400）默认就是 UTF-8，冗余但无害 |
+| `-Duser.country=CN -Duser.language=zh` | 只改 `Locale.getDefault()`，Kafka 日志是硬编码英文，收益接近零 |
+
+编码这件事在镜像层面已经解决了：`docker/jvm/Dockerfile-uos` 里有
+`ENV LANG=C.UTF-8 LANGUAGE=C.UTF-8 LC_ALL=C.UTF-8`，`sun.jnu.encoding` 因此是 UTF-8。
+真要改 locale，改镜像的 `ENV`，不要在 JVM 参数上折腾。
 
 ### native 变体
 
@@ -245,10 +267,60 @@ native 镜像是 GraalVM AOT 编译出的单个二进制（`/opt/kafka/kafka.Kaf
 java 进程是容器里的 PID 1，不用装 `ps`：
 
 ```bash
-kubectl -n middleware exec -it kafka-0 -- tr '\0' '\n' < /proc/1/cmdline | grep -E 'RAMPercentage|MaxGCPause'
+kubectl -n middleware exec -it kafka-0 -- tr '\0' '\n' < /proc/1/cmdline | grep -E 'Xmx|RAMPercentage|MaxGCPause'
 ```
 
-能看到 `-XX:MaxRAMPercentage=75.0 -XX:InitialRAMPercentage=50.0 ...` 就说明注入生效了。
+## 机架感知：打散不等于副本跨区
+
+这两件事经常被混为一谈，但只做第一件**不安全**：
+
+| | 拓扑打散 | `broker.rack` |
+| --- | --- | --- |
+| 作用 | 保证 Pod 落到不同可用区 | 让 Kafka 把一个分区的副本跨机架摆放 |
+| 解决 | 挂一个区不会全挂（可用性） | 挂一个区不丢数据（持久性） |
+| 谁来做 | Kubernetes 调度器 | Kafka 自己的副本放置逻辑 |
+
+**只打散不设 `broker.rack` 时，Kafka 认为所有 broker 在同一机架，同一分区的 3 个副本
+仍可能挤在同一个可用区 —— 那个区挂掉就丢数据。**
+
+```yaml
+rackAwareness:
+  topologyKey: topology.kubernetes.io/zone   # 留空 = 关闭
+  readNodeLabel: true                        # 需要 ClusterRole(nodes get)
+  whenUnsatisfiable: DoNotSchedule
+```
+
+### 为什么需要 ClusterRole
+
+一个 StatefulSet 的所有 Pod 共用同一份模板，env 值没法按 Pod 变，所以
+`KAFKA_BROKER_RACK` 不能在模板里写死。唯一正确的做法是在**启动时**读所在 Node 的标签：
+
+```bash
+_node=$(curl ... "https://$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT/api/v1/nodes/$POD_NODE")
+export KAFKA_BROKER_RACK=<从 _node 里取出 topologyKey 对应的标签值>
+exec /etc/kafka/docker/run
+```
+
+Node 是集群级资源，只能靠 `ClusterRole` 授权。chart 只给 `nodes` 的 `get`，
+不碰 `list`/`watch`，也不碰任何命名空间内资源；并且**只在 `readNodeLabel=true` 时创建**，
+默认不产生任何集群级对象。
+
+集群不允许创建 ClusterRole 时，保持 `false`，改用 `kafka.config` 手工设 `broker.rack`
+（所有 broker 同一个值，只在单机架场景下有意义）。
+
+### `whenUnsatisfiable` 怎么选
+
+- `DoNotSchedule`（默认，硬约束）：只有 1 个可用区时也不会卡住调度（skew 恒为 0），
+  但如果你同时配了和拓扑冲突的 `nodeSelector`，Pod 会 Pending。
+- `ScheduleAnyway`（软约束）：一定调度得出去，但可能全挤在一个区。
+
+### 前提：Node 上真的有这个标签
+
+```bash
+kubectl get nodes -L topology.kubernetes.io/zone
+```
+
+标签不存在时 broker 会**启动失败**并打印明确错误（不会带着错误的 rack 静默跑起来）。
 
 ## 配置注入方式
 
@@ -276,6 +348,7 @@ kafka:
 | 配置键 | 默认值 |
 | --- | --- |
 | `num.partitions` | `3` |
+| `auto.create.topics.enable` | `false` |
 | `default.replication.factor` | `min(3, broker 副本数)` |
 | `min.insync.replicas` | `min(2, broker 副本数)` |
 | `offsets.topic.replication.factor` | `min(3, broker 副本数)` |
@@ -286,6 +359,18 @@ kafka:
 
 `node.id`、`advertised.listeners`、`listeners`、`controller.quorum.voters`、`CLUSTER_ID`
 由 chart 托管，不要在 `kafka.config` 里覆盖。
+
+`metadata.version` 有专用字段 `kafka.metadataVersion`（会同时注入 broker 与 controller），
+不要在 `kafka.config` 里重复设置 —— 两者同时存在会在渲染阶段被拦下。
+
+### `auto.create.topics.enable` 为什么默认关掉
+
+Kafka 的出厂值是 `true`：客户端往一个不存在的 topic 写数据，broker 会**自动建一个
+RF=1、分区数等于 `num.partitions` 的主题**。在 3 副本集群上这等于埋雷 ——
+拼错一个 topic 名，你得到的是一个没有冗余的主题，而且没有任何报错。
+
+生产环境一律显式建主题（`KafkaTopic` / `kafka-topics.sh`），所以这里默认 `false`。
+确有需要就在 `kafka.config` 里改回 `true`。
 
 ## StorageClass 自动探测
 
@@ -645,11 +730,16 @@ kafka-broker.middleware.svc.cluster.local:9092
 | `tls.initImage` | `""` | 初始化容器镜像，留空复用主镜像 |
 | `tls.initResources` | `50m/64Mi → 200m/256Mi` | TLS 初始化容器资源，四项齐全 |
 | `cleanup.enabled` | `true` | 卸载时自动回收 PVC 与 cluster-id Secret |
-| `jvm.maxRAMPercentage` | `75.0` | 堆上限占容器 limit 的百分比，改 limit 即改堆 |
+| `jvm.maxRAMPercentage` | `50.0` | 堆上限占容器 limit 的百分比，改 limit 即改堆 |
+| `jvm.maxHeap` | `6Gi` | 堆的绝对上限，`堆 = min(limit × 百分比, 本值)`；留空 = 不封顶 |
 | `jvm.initialRAMPercentage` | `50.0` | 初始堆占 limit 的百分比，须 ≤ 上一项；等于它可避免堆伸缩 Full GC |
 | `jvm.exitOnOutOfMemoryError` | `true` | 堆 OOM 直接退出，交给 kubelet 重启 |
 | `jvm.performanceOpts` | G1 + `MaxGCPauseMillis=20` … | 显式写全，补回被镜像 launch 脚本冲掉的默认值 |
 | `jvm.extraOpts` | `""` | 追加的 JVM 参数，例如堆转储开关 |
+| `rackAwareness.topologyKey` | `""` | 机架拓扑键，留空 = 关闭；多可用区填 `topology.kubernetes.io/zone` |
+| `rackAwareness.readNodeLabel` | `false` | 读 Node 标签设置 `broker.rack`，需要 ClusterRole(nodes get) |
+| `rackAwareness.whenUnsatisfiable` | `DoNotSchedule` | 拓扑打散严格程度，可选 `ScheduleAnyway` |
+| `kafka.metadataVersion` | `""` | KRaft 元数据版本，留空跟随镜像默认；生产建议 pin，如 `4.3-IV0` |
 
 ## 卸载清理
 
@@ -770,15 +860,29 @@ Hook Job —— **每一个**都同时给了 `requests` 与 `limits` 的 `cpu` /
 对应的 values 字段：`broker.resources` / `controller.resources` /
 `tls.initResources` / `cleanup.resources`。
 
-**11. 堆大小为什么用百分比而不是 `-Xmx`**
+**11. 堆为什么是 `min(limit × 比例, 绝对上限)`**
 
 `-Xmx` 和 `resources.limits.memory` 是两个互不知情的数字，改一个忘一个就是浪费内存
 或被 OOMKill。JDK 10 起 JVM 自己读 cgroup limit（`UseContainerSupport` 默认开启），
-所以 chart 只注入 `-XX:MaxRAMPercentage` / `-XX:InitialRAMPercentage`，堆自动跟着
-limit 走。副作用是 **limit 变成硬前提**：没有 limit 时 JVM 看到的是宿主机内存，
-75% 会直接撑爆节点 —— 这也正好和第 10 点互相咬合，资源校验保证了 limit 一定存在。
+所以比例这一级交给 `-XX:MaxRAMPercentage`。
 
-另外 `heapOpts` 一旦非空就整体接管，百分比方案失效，所以默认留空。
+但纯百分比不够：它表达不了"不超过 6 GB"。Kafka 官方给的是 `-Xmx6g`，Confluent 说
+"堆不需要超过 6 GB"，Strimzi 默认 50% 且封顶 5 GB —— 三家都指向绝对上限。
+limit 32Gi 时 50% 就是 16Gi，页缓存被挤光。所以第二级用 `jvm.maxHeap` 封顶，
+触顶后改用 `-Xmx/-Xms` 固定值（也顺带满足官方 `-Xms == -Xmx` 的建议）。
+
+代价是模板里真的要去解析 `8Gi` 这类字符串了（`kafka.memoryToMi`）。这是唯一躲不掉的
+地方 —— 而 JVM 又不认 `Gi` 后缀，得再换算成 `m` 下发。
+
+副作用：**limit 变成硬前提**。没有 limit 时 JVM 看到的是宿主机内存，50% 也会撑爆节点
+—— 这正好和第 10 点互相咬合，资源校验保证了 limit 一定存在。
+
+**12. 机架感知为什么需要 ClusterRole**
+
+`broker.rack` 必须按 Pod 取不同值，而一个 StatefulSet 的所有 Pod 共用同一份模板，
+env 写不进去。唯一正确的做法是启动时读所在 Node 的标签，而 Node 是集群级资源，
+只能靠 ClusterRole 授权。chart 只给 `nodes` 的 `get`，且只在显式开启时才创建 ——
+不给的话，集群里凭空多一个集群级 RBAC 对象是很容易被安全审计打回的。
 
 ## 已知限制
 
@@ -805,8 +909,13 @@ limit 走。副作用是 **limit 变成硬前提**：没有 limit 时 JVM 看到
 - **不内置 exporter / UI**。需要监控与可视化请单独部署 kafka-exporter 与 kafka-ui，
   它们通过 `kafka-broker.<ns>.svc:9092` 接入即可。
 - **JVM 参数按"角色"统一，不能按 Pod 单独设**。同一角色下所有副本共用一份
-  `KAFKA_HEAP_OPTS`（百分比值本身随各自 limit 走，所以规格一致时行为一致）。
+  `KAFKA_HEAP_OPTS`（堆值随各自 limit 走，所以规格一致时行为一致）。
   要让个别 Pod 用不同堆参数，只能拆成多个 release 或改 StatefulSet。
+- **机架感知只有 `readNodeLabel` 一种自动模式**。它假设所有 broker 都在同一套
+  Node 标签体系下；如果集群里只有部分节点打了 zone 标签，没标签的节点上 broker
+  会启动失败（这是刻意的，比带着错误 rack 静默跑起来安全）。
+- **`metadataVersion` 只能升不能降**。留空时元数据版本跟随镜像，升级 Kafka 版本会
+  一起漂移；显式 pin 之后要按「先升版本、再抬元数据版本」两步走，且没有回滚路径。
 - **native 变体拿不到任何 JVM 调优**。没有 JVM，`jvm.*` 与 `heapOpts` 全部忽略；
   GraalVM 原生镜像的堆由镜像自身按 cgroup 管理，chart 无法介入。
 

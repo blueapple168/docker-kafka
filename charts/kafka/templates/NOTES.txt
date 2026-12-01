@@ -16,11 +16,12 @@ Kafka 已部署（separated：controller {{ int .Values.controller.replicaCount 
           {{- end }}
 集群 ID : kubectl -n {{ $ns }} get secret {{ include "kafka.clusterIdSecretName" . }} -o jsonpath='{.data.cluster-id}' | base64 -d
 {{- if eq (include "kafka.imageVariant" .) "jvm" }}
-JVM 堆  : {{ include "kafka.jvmHeapOpts" (dict "ctx" . "heapOpts" .Values.broker.heapOpts) }}
-          按 broker 容器 limit（{{ .Values.broker.resources.limits.memory }}）的百分比推导，改 limit 即改堆
+JVM 堆  : {{ include "kafka.jvmHeapOpts" (dict "ctx" . "heapOpts" .Values.broker.heapOpts "limit" .Values.broker.resources.limits.memory) }}
+          broker limit = {{ .Values.broker.resources.limits.memory }}，堆 = min(limit × {{ .Values.jvm.maxRAMPercentage }}%{{ if .Values.jvm.maxHeap }}, 上限 {{ .Values.jvm.maxHeap }}{{ end }})，改 limit 即改堆
 {{- else }}
 JVM 堆  : native 变体没有 JVM，未注入任何堆参数
 {{- end }}
+元数据版: {{ .Values.kafka.metadataVersion | default "（留空，跟随镜像默认，升级时会漂移）" }}
 
 1) 看 Pod 状态：
    kubectl -n {{ $ns }} get pod -l app.kubernetes.io/instance={{ .Release.Name }} -o wide
@@ -134,10 +135,12 @@ JVM 堆  : native 变体没有 JVM，未注入任何堆参数
 {{- if eq (include "kafka.imageVariant" .) "jvm" }}
 
 注意（JVM 堆不要手调）：
-   堆是按容器 limit 的百分比算的（-XX:MaxRAMPercentage），没有写死 -Xmx：
+   堆 = min(limit × {{ .Values.jvm.maxRAMPercentage }}%{{ if .Values.jvm.maxHeap }}, {{ .Values.jvm.maxHeap }}{{ end }})，两级都随 limit 走：
    改 broker.resources.limits.memory 堆会自动跟着变，不需要再动 heapOpts。
+   没触顶时下发 -XX:MaxRAMPercentage，触顶时改用 -Xmx/-Xms 固定值，
+   把多出来的内存让给 OS 页缓存（Kafka 官方与 Confluent 都建议堆不超过 6GB 量级）。
    反过来，一旦填了 heapOpts（或 broker.heapOpts / controller.heapOpts），
-   百分比方案就整体失效，堆不再随 limit 走 —— 除非确实需要固定堆，否则留空。
+   整套推导就整体失效 —— 除非确实需要固定堆，否则留空。
    {{- if ne (float64 .Values.jvm.initialRAMPercentage) (float64 .Values.jvm.maxRAMPercentage) }}
 
    当前 initial({{ .Values.jvm.initialRAMPercentage }}%) < max({{ .Values.jvm.maxRAMPercentage }}%)，
@@ -148,4 +151,20 @@ JVM 堆  : native 变体没有 JVM，未注入任何堆参数
    核对实际生效的 JVM 参数（java 是 PID 1，不需要 ps）：
      kubectl -n {{ $ns }} exec -it {{ include "kafka.brokerStsName" . }}-0 -- \
        tr '\0' '\n' < /proc/1/cmdline | grep -E 'RAMPercentage|MaxGCPause'
+{{- end }}
+{{- if .Values.rackAwareness.topologyKey }}
+
+机架感知（拓扑键 {{ .Values.rackAwareness.topologyKey }}）：
+   Pod 已按 {{ .Values.rackAwareness.topologyKey }} 打散（maxSkew=1，{{ .Values.rackAwareness.whenUnsatisfiable | default "DoNotSchedule" }}）。
+{{- if .Values.rackAwareness.readNodeLabel }}
+   broker.rack 由启动脚本读所在 Node 的标签得出，核对实际值：
+     kubectl -n {{ $ns }} logs {{ include "kafka.brokerStsName" . }}-0 | grep 'broker.rack'
+   权限由 ClusterRole {{ include "kafka.rackNodeReaderName" . }}（仅 nodes get）提供。
+{{- else }}
+   ⚠️ broker.rack **没有设置**：Kafka 会认为所有 broker 在同一机架，
+      同一分区的多个副本仍可能落在同一个可用区 —— 那个区挂掉就丢数据。
+      打散只解决"挂一个区不会全挂"，不等于副本跨区。
+   要真正生效，把 rackAwareness.readNodeLabel 设为 true（需要能创建 ClusterRole），
+   或自行在 kafka.config 里手工设 broker.rack（所有 broker 同值，仅单机架有意义）。
+{{- end }}
 {{- end }}

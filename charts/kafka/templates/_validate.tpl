@@ -130,8 +130,9 @@
 {{- /* ---------------------------------------------------------------------
      JVM 参数
 
-     堆是按容器 limit 的百分比算的（-XX:MaxRAMPercentage），所以百分比本身
-     必须是合法区间；initial > max 会让 JVM 启动直接报错。
+     堆 = min(limit × 百分比, maxHeap)，两级都要能解析：
+       - 百分比必须是合法区间，initial > max 会让 JVM 启动直接报错；
+       - maxHeap 解析不出来就等于不封顶，大内存节点上堆会失控，必须拦。
      只有 variant=jvm 才校验，native 变体根本不注入这些参数。
 --------------------------------------------------------------------- */ -}}
 {{- if eq (include "kafka.imageVariant" .) "jvm" -}}
@@ -143,6 +144,44 @@
   {{- if or (le $initPct 0.0) (gt $initPct $maxPct) -}}
     {{- fail (printf "\n[values 校验失败] jvm.initialRAMPercentage = %v 不合法。\n必须 > 0 且 <= jvm.maxRAMPercentage（当前 %v），否则 JVM 启动时会直接报\n「Initial heap size set to a larger value than the maximum heap size」。\n" .Values.jvm.initialRAMPercentage .Values.jvm.maxRAMPercentage) -}}
   {{- end -}}
+  {{- if .Values.jvm.maxHeap -}}
+    {{- $capMi := int (include "kafka.memoryToMi" (toString .Values.jvm.maxHeap)) -}}
+    {{- if le $capMi 0 -}}
+      {{- fail (printf "\n[values 校验失败] jvm.maxHeap = %q 无法识别。\n支持 6Gi / 6144Mi / 6G / 6144M / 纯字节数；写错会导致上限失效，\n大内存节点上堆会被算成 limit 的一半。\n" (toString .Values.jvm.maxHeap)) -}}
+    {{- end -}}
+    {{- /* 封顶要用 limit 算百分比，limit 解析不出来就静默不封顶 —— 这里提前拦掉 */ -}}
+    {{- $jvmLimits := list (dict "who" "broker.resources.limits.memory" "v" .Values.broker.resources.limits.memory) -}}
+    {{- if not (include "kafka.isCombined" .) -}}
+      {{- $jvmLimits = append $jvmLimits (dict "who" "controller.resources.limits.memory" "v" .Values.controller.resources.limits.memory) -}}
+    {{- end -}}
+    {{- range $x := $jvmLimits -}}
+      {{- if le (int (include "kafka.memoryToMi" (toString $x.v))) 0 -}}
+        {{- fail (printf "\n[values 校验失败] %s = %q 无法识别，无法判断是否需要按 jvm.maxHeap 封顶。\n支持 8Gi / 8192Mi / 8G 等写法。\n" $x.who (toString $x.v)) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+
+{{- /* ---------------------------------------------------------------------
+     机架感知
+
+     拓扑打散和 broker.rack 是两件事，配置上有两个硬约束：
+       1) readNodeLabel 要靠 topologyKey 才知道读哪个标签，缺了它等于什么都没做；
+       2) broker.rack 只能有一个来源 —— 既要读 Node 标签又在 kafka.config 里
+          手写 broker.rack，运行时会互相覆盖，结果不可预期。
+--------------------------------------------------------------------- */ -}}
+{{- if .Values.rackAwareness.readNodeLabel -}}
+  {{- if not .Values.rackAwareness.topologyKey -}}
+    {{- fail "\n[values 校验失败] rackAwareness.readNodeLabel=true 但 rackAwareness.topologyKey 为空。\nreadNodeLabel 要按 topologyKey 去 Node 上取标签值，没有键就无从读起。\n常用值：topology.kubernetes.io/zone。\n" -}}
+  {{- end -}}
+  {{- if hasKey (.Values.kafka.config | default dict) "broker.rack" -}}
+    {{- fail "\n[values 校验失败] rackAwareness.readNodeLabel=true 与 kafka.config 里的 broker.rack 冲突。\n两者都会设置 KAFKA_BROKER_RACK，运行时会互相覆盖。\n要么删掉 kafka.config 里的 broker.rack（推荐，让 chart 按 Node 标签自动算），\n要么把 rackAwareness.readNodeLabel 关掉、手工维护这个值。\n" -}}
+  {{- end -}}
+{{- end -}}
+
+{{- /* metadata.version 只能有一个来源，否则 broker 上会出现同名 env 互相覆盖 */ -}}
+{{- if and .Values.kafka.metadataVersion (hasKey (.Values.kafka.config | default dict) "metadata.version") -}}
+  {{- fail "\n[values 校验失败] kafka.metadataVersion 与 kafka.config 里的 metadata.version 同时存在。\n两者都会生成 KAFKA_METADATA_VERSION，broker 上会互相覆盖。\n请只保留 kafka.metadataVersion（它有专用字段，会同时注入 broker 与 controller）。\n" -}}
 {{- end -}}
 
 {{- /* 生成的名称长度（StatefulSet 名 + "-controller-headless" 后缀要能被 63 字符截断消化） */ -}}

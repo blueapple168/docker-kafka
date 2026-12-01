@@ -76,7 +76,11 @@ spec:
                     app.kubernetes.io/component: broker
           {{- end }}
       {{- end }}
-      {{- with .Values.topologySpreadConstraints }}
+      {{- $spread := .Values.topologySpreadConstraints | default list }}
+      {{- if .Values.rackAwareness.topologyKey }}
+      {{- $spread = append $spread (include "kafka.rackSpread" (dict "ctx" . "component" "broker") | fromYaml) }}
+      {{- end }}
+      {{- with $spread }}
       topologySpreadConstraints:
         {{- toYaml . | nindent 8 }}
       {{- end }}
@@ -137,6 +141,28 @@ spec:
 
               ordinal="${POD_NAME##*-}"
               export KAFKA_NODE_ID=$(( ordinal + {{ int .Values.broker.nodeIdBase }} ))
+              {{- if and .Values.rackAwareness.topologyKey .Values.rackAwareness.readNodeLabel }}
+              if ! command -v curl >/dev/null 2>&1; then
+                echo "ERROR: 镜像里没有 curl，无法读取 Node 标签来设置 broker.rack。" >&2
+                echo "       要么换回自带 curl 的镜像，要么关掉 rackAwareness.readNodeLabel 改用手工设置 broker.rack。" >&2
+                exit 1
+              fi
+              _sa=/var/run/secrets/kubernetes.io/serviceaccount
+              _node=$(curl -sS --max-time 10 --cacert "$_sa/ca.crt" \
+                -H "Authorization: Bearer $(cat "$_sa/token")" \
+                "https://${KUBERNETES_SERVICE_HOST}:${KUBERNETES_SERVICE_PORT}/api/v1/nodes/${POD_NODE}") || {
+                echo "ERROR: 读取 Node ${POD_NODE} 失败。检查 ServiceAccount 是否绑定了 nodes get 的 ClusterRole。" >&2
+                exit 1
+              }
+              if ! grep -qF "\"${RACK_TOPOLOGY_KEY}\"" <<<"$_node"; then
+                echo "ERROR: Node ${POD_NODE} 上没有标签 ${RACK_TOPOLOGY_KEY}，无法确定 broker.rack。" >&2
+                exit 1
+              fi
+              _rest=${_node#*"\"${RACK_TOPOLOGY_KEY}\""}
+              _rest=${_rest#*\"}
+              export KAFKA_BROKER_RACK=${_rest%%\"*}
+              echo "==> broker.rack=${KAFKA_BROKER_RACK}（读自 Node ${POD_NODE} 的 ${RACK_TOPOLOGY_KEY}）"
+              {{- end }}
               export KAFKA_ADVERTISED_LISTENERS="{{ $protocol }}://${POD_NAME}.{{ $headless }}.{{ .Release.Namespace }}.svc.{{ .Values.clusterDomain }}:{{ int .Values.kafka.brokerPort }}"
               {{- if .Values.broker.external.enabled }}
               HOST_PATTERN={{ .Values.broker.external.hostPattern | quote }}
@@ -184,8 +210,8 @@ spec:
               value: {{ include "kafka.controllerQuorumVoters" . | quote }}
             - name: KAFKA_LOG_DIRS
               value: {{ .Values.kafka.logDirs | quote }}
-            {{- /* JVM 堆按 broker.resources.limits.memory 百分比推导，见 _helpers.tpl */}}
-            {{- include "kafka.jvmEnv" (dict "ctx" . "heapOpts" .Values.broker.heapOpts) | nindent 12 }}
+            {{- /* JVM 堆按 broker.resources.limits.memory 推导并受 jvm.maxHeap 封顶 */}}
+            {{- include "kafka.jvmEnv" (dict "ctx" . "heapOpts" .Values.broker.heapOpts "limit" .Values.broker.resources.limits.memory) | nindent 12 }}
             {{- /*
               SCRAM 凭据的声明式引导：只在「combined 模式 + SASL + 非 PLAIN」时注入。
               STORAGE_FORMAT_ARGS 不带 KAFKA_ 前缀，镜像不会把它当成 server.properties，
@@ -201,7 +227,9 @@ spec:
                   key: storage-format-args
             {{- end }}
             {{- include "kafka.configEnv" . | nindent 12 }}
+            {{- include "kafka.metadataVersionEnv" . | nindent 12 }}
             {{- include "kafka.brokerSecurityEnv" . | nindent 12 }}
+            {{- include "kafka.rackEnv" . | nindent 12 }}
             {{- with .Values.kafka.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

@@ -364,6 +364,16 @@ descriptors:
       - 'urn:alm:descriptor:description:en:JVM reads the container cgroup limit itself (-XX:MaxRAMPercentage); no -Xmx needed'
       - 'urn:alm:descriptor:description:zh:堆上限按容器内存 limit 的百分比自动推导（-XX:MaxRAMPercentage），改 limit 就改堆。Kafka 还要留非堆内存与页缓存，50~80 比较合理'
 
+  - path: jvm.maxHeap
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:clusterConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:6Gi'
+      - 'urn:alm:descriptor:label:en:Max Heap (absolute cap)'
+      - 'urn:alm:descriptor:label:zh:堆绝对上限'
+      - 'urn:alm:descriptor:description:en:Heap = min(limit x percentage, this cap). Kafka guidance is 5-6 GB; leave empty to disable the cap'
+      - 'urn:alm:descriptor:description:zh:堆 = min(limit × 百分比, 本值)。Kafka 官方建议堆不超过 6GB 量级，其余留给页缓存；留空 = 不封顶（大内存节点上很危险）。支持 6Gi / 6144Mi / 6G'
+
   - path: jvm.initialRAMPercentage
     x-descriptors:
       - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:clusterConfiguration'
@@ -403,6 +413,37 @@ descriptors:
       - 'urn:alm:descriptor:label:zh:追加 JVM 参数'
       - 'urn:alm:descriptor:description:en:Appended after performance options, e.g. -XX:+HeapDumpOnOutOfMemoryError'
       - 'urn:alm:descriptor:description:zh:拼在 GC 参数之后，例如 -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/var/lib/kafka/data'
+
+  - path: kafka.metadataVersion
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:clusterConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:'
+      - 'urn:alm:descriptor:label:en:KRaft Metadata Version'
+      - 'urn:alm:descriptor:label:zh:KRaft 元数据版本'
+      - 'urn:alm:descriptor:description:en:Leave empty to follow the image default (drifts on upgrade). Pin it for production, e.g. 4.3-IV0. Upgrade only'
+      - 'urn:alm:descriptor:description:zh:留空 = 跟随镜像默认，升级时元数据版本会漂移。生产建议 pin，例如 4.3-IV0。只能升不能降'
+
+  - path: rackAwareness.topologyKey
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:clusterConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:'
+      - 'urn:alm:descriptor:label:en:Rack Topology Key'
+      - 'urn:alm:descriptor:label:zh:机架拓扑键'
+      - 'urn:alm:descriptor:description:en:Empty disables rack awareness. Use topology.kubernetes.io/zone for multi-AZ'
+      - 'urn:alm:descriptor:description:zh:留空 = 关闭。多可用区填 topology.kubernetes.io/zone，同机房多机架填自定义标签'
+
+  - path: rackAwareness.readNodeLabel
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:clusterConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:booleanSwitch'
+      - 'urn:alm:descriptor:com.tectonic.default:false'
+      - 'urn:alm:descriptor:ui:fieldDependency:rackAwareness.topologyKey:'
+      - 'urn:alm:descriptor:label:en:Set broker.rack from Node label'
+      - 'urn:alm:descriptor:label:zh:按 Node 标签设置 broker.rack'
+      - 'urn:alm:descriptor:description:en:Creates a ClusterRole (nodes get) and reads the Node label at startup. Without it Kafka cannot spread replicas across racks'
+      - 'urn:alm:descriptor:description:zh:开启后创建 ClusterRole(nodes get)，broker 启动时读所在 Node 的标签设置 broker.rack。不设它，即使 Pod 分散在不同区，同分区副本仍可能挤在一个区'
 
   - path: broker.heapOpts
     x-descriptors:

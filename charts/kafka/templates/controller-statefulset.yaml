@@ -77,7 +77,11 @@ spec:
                     app.kubernetes.io/component: controller
           {{- end }}
       {{- end }}
-      {{- with .Values.topologySpreadConstraints }}
+      {{- $spread := .Values.topologySpreadConstraints | default list }}
+      {{- if .Values.rackAwareness.topologyKey }}
+      {{- $spread = append $spread (include "kafka.rackSpread" (dict "ctx" . "component" "controller") | fromYaml) }}
+      {{- end }}
+      {{- with $spread }}
       topologySpreadConstraints:
         {{- toYaml . | nindent 8 }}
       {{- end }}
@@ -141,8 +145,9 @@ spec:
               value: {{ include "kafka.controllerQuorumVoters" . | quote }}
             - name: KAFKA_LOG_DIRS
               value: {{ .Values.kafka.logDirs | quote }}
-            {{- /* JVM 堆按 controller.resources.limits.memory 百分比推导，见 _helpers.tpl */}}
-            {{- include "kafka.jvmEnv" (dict "ctx" . "heapOpts" .Values.controller.heapOpts) | nindent 12 }}
+            {{- /* JVM 堆按 controller.resources.limits.memory 推导并受 jvm.maxHeap 封顶 */}}
+            {{- include "kafka.jvmEnv" (dict "ctx" . "heapOpts" .Values.controller.heapOpts "limit" .Values.controller.resources.limits.memory) | nindent 12 }}
+            {{- include "kafka.metadataVersionEnv" . | nindent 12 }}
             {{- /*
               SCRAM 凭据的引导参数。
               separated 模式下元数据日志只由 controller 拥有，所以 --add-scram 必须打在

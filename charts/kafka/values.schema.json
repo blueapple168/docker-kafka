@@ -189,6 +189,27 @@
       }
     },
 
+    "rackAwareness": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "机架感知：拓扑打散 + broker.rack",
+      "properties": {
+        "topologyKey": {
+          "type": "string",
+          "description": "拓扑键，例如 topology.kubernetes.io/zone；留空 = 关闭"
+        },
+        "readNodeLabel": {
+          "type": "boolean",
+          "description": "从 Node 标签读实际拓扑值设置 broker.rack；需要 ClusterRole(nodes get)，默认关闭"
+        },
+        "whenUnsatisfiable": {
+          "type": "string",
+          "enum": ["DoNotSchedule", "ScheduleAnyway"],
+          "description": "拓扑打散严格程度"
+        }
+      }
+    },
+
     "jvm": {
       "type": "object",
       "additionalProperties": false,
@@ -211,6 +232,10 @@
         "exitOnOutOfMemoryError": {
           "type": "boolean",
           "description": "堆 OOM 时退出进程（-XX:+ExitOnOutOfMemoryError），交给 kubelet 重启"
+        },
+        "maxHeap": {
+          "type": "string",
+          "description": "堆的绝对上限，例如 6Gi；留空 = 只按百分比不封顶。触顶后改用 -Xmx/-Xms 固定值（JVM 不认 Gi 后缀，内部换算成 m 下发）"
         },
         "performanceOpts": {
           "type": "string",
@@ -244,6 +269,11 @@
           "minimum": 1,
           "maximum": 65535,
           "description": "外部访问端口（broker.external.enabled=true 时生效）"
+        },
+        "metadataVersion": {
+          "type": "string",
+          "pattern": "^$|^[0-9]+\\.[0-9]+-IV[0-9]+$",
+          "description": "KRaft 元数据版本（metadata.version）；留空 = 跟随镜像默认，升级时会漂移。生产建议 pin，例如 4.3-IV0。只能升不能降"
         },
         "logDirs": {
           "type": "string",

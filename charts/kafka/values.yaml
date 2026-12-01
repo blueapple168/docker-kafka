@@ -79,45 +79,99 @@ image:
 # ============================================================================
 # JVM 参数（只对 variant=jvm 生效；native 变体没有 JVM，整段被忽略）
 #
-# 核心原则：堆大小从容器 limit 推导，不写死 -Xmx。
-#   JVM（JDK 10+，本镜像为 Temurin 25）默认开启 UseContainerSupport，
-#   自己读 cgroup 的 memory limit，所以 -XX:MaxRAMPercentage 天然跟着
-#   broker.resources.limits.memory / controller.resources.limits.memory 走：
-#   改 limit 就改了堆，模板里不需要解析 "4Gi" 这类字符串。
+# 堆大小 = min(limit × maxRAMPercentage, maxHeap)，两级都从容器 limit 推导：
+#   - 没触顶时用 -XX:MaxRAMPercentage，JVM（JDK 10+，本镜像 Temurin 25）自己读
+#     cgroup limit，改 resources.limits.memory 堆就跟着变；
+#   - 触顶时改用 -Xmx/-Xms 固定值，把多出来的内存让给 OS 页缓存。
+#
+# 为什么要 maxHeap 这个绝对上限（一手依据）：
+#   - Apache Kafka 官方 java-version 页给的基线是 "-Xmx6g -Xms6g"；
+#   - Confluent 生产指南："堆不需要超过 6 GB，32 GB 机器上文件系统缓存可达 28-30 GB"；
+#   - Strimzi 默认堆 = 可用内存的 50%，上限 5 GB。
+#   三家一致：堆有绝对上限。而 -XX:MaxRAMPercentage 表达不了"不超过 6GB"——
+#   limit 32Gi 时 50% 就是 16Gi，页缓存被挤光，读写全落盘。
 #
 #   ⚠️ 前提是 limit 必须存在。没有 limit 时 JVM 会按**宿主机**内存算百分比，
-#      堆会直接撑爆节点。chart 的 _validate.tpl 已经强制要求每个容器都声明
-#      requests/limits，所以这条不会被漏掉。
+#      堆会直接撑爆节点。chart 的 _validate.tpl 已强制要求每个容器声明
+#      requests/limits，这条不会被漏掉。
 # ============================================================================
 jvm:
   # -- 堆上限占容器内存 limit 的百分比（-XX:MaxRAMPercentage）。
-  #    75% 是「留够非堆 + 页缓存」的经验值：JVM 除堆之外还要吃 Metaspace、
-  #    Code Cache、直接内存、线程栈，Kafka 还依赖 OS 页缓存做读写加速，
-  #    所以不能把 limit 全给堆。内存越大的节点越该往下调（页缓存更重要）。
-  maxRAMPercentage: 75.0
+  #    默认 50% 与 Strimzi 的默认值一致：JVM 除堆之外还要吃 Metaspace、Code Cache、
+  #    直接内存、线程栈，Kafka 更依赖 OS 页缓存做读写加速，不能把 limit 全给堆。
+  maxRAMPercentage: 50.0
   # -- 初始堆占 limit 的百分比（-XX:InitialRAMPercentage）。
-  #    注意：G1 会在 initial ~ max 之间动态伸缩堆，伸缩会触发 Full GC。
-  #    Kafka 官方建议 -Xms == -Xmx，想彻底避免伸缩就把它设成和上面一样（75.0）。
+  #    默认与上限相同（等价于 Kafka 官方推荐的 -Xms == -Xmx）：堆一次到位，
+  #    不会在运行中伸缩。调小它可以让 Pod 启动时少占内存，代价是 G1 伸缩堆时
+  #    会触发 Full GC。注意：一旦触顶 maxHeap，这一项不再生效（堆固定为上限值）。
   initialRAMPercentage: 50.0
+  # -- 堆的绝对上限。留空 = 只按百分比算，不封顶（大内存节点上很危险）。
+  #    支持 6Gi / 6144Mi / 6G 等写法；内部换算成 MiB 后以 -Xmx6144m 形式下发
+  #    （JVM 不认 Gi 后缀，只认 k/K/m/M/g/G 与纯字节数）。
+  maxHeap: "6Gi"
   # -- 堆 OOM 时直接退出进程（-XX:+ExitOnOutOfMemoryError），交给 kubelet 重启。
   #    比留一个内存已经错乱、还在接流量的 broker 更安全。
   exitOnOutOfMemoryError: true
-  # -- Kafka 推荐的 GC / 运行时参数。
+  # -- GC / 运行时参数，取自 Apache Kafka 官方 java-version 页给出的基线。
   #    为什么要显式写：镜像的 docker/jvm/launch 在启动 kafka-server-start.sh 前
   #    总会把 KAFKA_JVM_PERFORMANCE_OPTS 拼成 "<原值> -XX:SharedArchiveFile=..."，
-  #    变量因此永远非空；而 bin/kafka-run-class.sh 只在它为空时才套用自带的默认值
-  #    （-XX:+UseG1GC -XX:MaxGCPauseMillis=20 -XX:InitiatingHeapOccupancyPercent=35
-  #     -XX:+ExplicitGCInvokesConcurrent），默认值实际上被静默丢掉了。
-  #    在这里写全，等于把上游本来的调优补回来。留空则完全交给镜像默认值。
-  performanceOpts: "-XX:+UseG1GC -XX:MaxGCPauseMillis=20 -XX:InitiatingHeapOccupancyPercent=35 -XX:+ExplicitGCInvokesConcurrent -Djava.awt.headless=true"
+  #    变量因此永远非空；而 bin/kafka-run-class.sh 只在它为空时才套用自带的默认值，
+  #    默认值实际上被静默丢掉了。留空则完全交给镜像默认值。
+  performanceOpts: "-XX:+UseG1GC -XX:MaxGCPauseMillis=20 -XX:InitiatingHeapOccupancyPercent=35 -XX:+ExplicitGCInvokesConcurrent -XX:MetaspaceSize=96m -XX:G1HeapRegionSize=16M -XX:MinMetaspaceFreeRatio=50 -XX:MaxMetaspaceFreeRatio=80 -Djava.awt.headless=true"
   # -- 追加的自定义 JVM 参数，拼在 performanceOpts 后面，例如
   #    "-XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/var/lib/kafka/data"
+  #
+  #    ⚠️ 不要往这里抄别的镜像的 JAVA_OPTS：本镜像的 kafka-run-class.sh 只认
+  #       KAFKA_HEAP_OPTS / KAFKA_JVM_PERFORMANCE_OPTS / KAFKA_OPTS /
+  #       KAFKA_JMX_OPTS / KAFKA_GC_LOG_OPTS，**JAVA_OPTS 完全不会被读取**。
+  #       另外这几条也基本是多余的，镜像里已经 ENV LANG=LC_ALL=C.UTF-8：
+  #         -Dfile.encoding=UTF-8             JDK 18+（JEP 400）默认就是 UTF-8
+  #         -Dsun.jnu.encoding=UTF-8          **只读属性，命令行设置无效**，由 locale 决定
+  #         -Djava.security.egd=.../urandom   JDK 9+ 不再用 egd，SecureRandom 已走 getrandom()
+  #         -Duser.country=CN -Duser.language=zh  Kafka 日志是英文硬编码，收益接近零
   extraOpts: ""
+
+# ============================================================================
+# 机架感知（rack awareness）
+#
+# 两件事必须分开看，只做第一件并不安全：
+#   1) 拓扑打散（topologySpreadConstraints）：保证 Pod 落到不同可用区，
+#      解决"挂一个区不会全挂"的可用性问题；
+#   2) broker.rack：让 Kafka 把一个分区的多个副本跨机架摆放。**不设它，
+#      即使 Pod 分散在不同区，同分区的 3 个副本仍可能挤在同一个区，
+#      那个区一挂就丢数据。**
+#
+# 难点：一个 StatefulSet 的所有 Pod 共用同一份模板，env 值没法按 Pod 变。
+# 唯一正确的做法是启动时读所在 Node 的标签，这需要 ClusterRole(nodes get)，
+# 所以 readNodeLabel 默认关闭，由你显式开启。
+# ============================================================================
+rackAwareness:
+  # -- 拓扑键；留空 = 完全关闭（不注入拓扑打散，也不设 broker.rack）。
+  #    多可用区集群填 topology.kubernetes.io/zone；同机房多机架可用自定义标签，
+  #    例如 topology.kubernetes.io/rack 或 failure-domain.beta.kubernetes.io/zone。
+  topologyKey: ""
+  # -- 是否从 Node 标签读取实际拓扑值来设置 broker.rack（真正的机架感知）。
+  #    开启后会创建 ClusterRole + ClusterRoleBinding（仅 nodes get），
+  #    并在 broker 启动脚本里调用 API 读取自己所在 Node 的标签。
+  #    集群不允许创建集群级 RBAC 时保持 false，改用 kafka.config 手工设 broker.rack
+  #    （所有 broker 同一个值，只在单机架场景下有意义）。
+  readNodeLabel: false
+  # -- 拓扑打散的严格程度：DoNotSchedule（硬约束，默认）/ ScheduleAnyway（软约束）。
+  #    只有 1 个可用区时 DoNotSchedule 也不会卡住调度（skew 恒为 0）。
+  whenUnsatisfiable: DoNotSchedule
 
 # ============================================================================
 # Kafka 通用参数（两种部署形态共用）
 # ============================================================================
 kafka:
+  # -- KRaft 元数据版本（server.properties 的 metadata.version）。
+  #    留空 = 由 Kafka 自己决定，**升级镜像时元数据版本会跟着漂移**：先升元数据、
+  #    再升 broker 才是官方要求的顺序，而留空等于把这个顺序交给镜像里的默认值。
+  #    生产建议显式 pin，例如 "4.3-IV0"（对应 Kafka 4.3.x）。升级顺序：
+  #      1) 先升 Kafka 版本（metadata.version 保持不变）
+  #      2) 确认集群稳定后，单独一次 helm upgrade 把本字段抬到新版本
+  #    元数据版本只能升不能降，改之前先确认没有回滚计划。
+  metadataVersion: ""
   # -- broker 对客户端暴露的端口
   brokerPort: 9092
   # -- controller 仲裁端口（仅集群内部使用，不要对外暴露）
