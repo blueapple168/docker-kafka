@@ -29,6 +29,10 @@
 <!-- IMAGE-TAGS:BEGIN -->
 | 镜像 tag | 变体 | Kafka 版本 | 平台 | Digest（前 16 位） | 构建完成（UTC） |
 | --- | --- | --- | --- | --- | --- |
+| `4.3.2-native-uos` | native | 4.3.2 | linux/amd64, linux/arm64 | `sha256:967c5d0432fb6ef4` | 2026-12-01 12:28 |
+| `4.3.2-uos` | jvm | 4.3.2 | linux/amd64, linux/arm64 | `sha256:9480c0253155493d` | 2026-12-01 12:28 |
+| `4.4.0-native-uos` | native | 4.4.0 | linux/amd64, linux/arm64 | `sha256:740f9a001b7f4818` | 2026-12-01 12:28 |
+| `4.4.0-uos` | jvm | 4.4.0 | linux/amd64, linux/arm64 | `sha256:b37addcdfd0aa0e7` | 2026-12-01 12:28 |
 | `4.3.1-native-uos` | native | 4.3.1 | linux/amd64, linux/arm64 | `sha256:4e0f4708c586ac25` | 2026-12-01 12:23 |
 | `4.3.1-uos` | jvm | 4.3.1 | linux/amd64, linux/arm64 | `sha256:b5c1e462733f339c` | 2026-12-01 12:23 |
 <!-- IMAGE-TAGS:END -->
