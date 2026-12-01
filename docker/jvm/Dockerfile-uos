@@ -96,11 +96,27 @@ LABEL stage=build-jsa
 ENV TZ=Asia/Shanghai
 ENV LANG=C.UTF-8 LANGUAGE=C.UTF-8 LC_ALL=C.UTF-8
 
+# 修正 setuptools 的版本信息: 版本号取本次构建日期 (形如 2026.12.01), 每次构建都更新。
+#
+# 单独成层的原因: build_date 每次构建都不同, 若并入下面那个 yum RUN,
+# 会让 makecache + install 这一大层的缓存每次都失效, 白白多花几分钟。
+# 匹配两种写法, 兼容基础镜像里仍是原版 39.2.0、或已被上一轮构建改成日期的情况;
+# 文件不存在时静默跳过 (基础镜像若升级 setuptools, dist-info 目录名会变)。
+# 注意: 这里只改上报的版本字符串, 不改 setuptools 的实际代码。
+ARG build_date
+RUN set -eux; \
+    setuptools_date="${build_date}"; \
+    if [ -z "${setuptools_date}" ]; then setuptools_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; fi; \
+    setuptools_date="$(printf '%s' "${setuptools_date}" | cut -c1-10 | tr '-' '.')"; \
+    echo "[setuptools] METADATA Version -> ${setuptools_date}"; \
+    sed -i -E "s/^Version: (39\.2\.0|[0-9]{4}\.[0-9]{2}\.[0-9]{2})/Version: ${setuptools_date}/" \
+        /usr/lib/python3.6/site-packages/setuptools-39.2.0.dist-info/METADATA 2>/dev/null || true; \
+    grep -H '^Version:' /usr/lib/python3.6/site-packages/setuptools-39.2.0.dist-info/METADATA 2>/dev/null || true
+
 # 单次 yum 会话: 调优 + 运行时依赖 + 清理
 RUN set -eux; \
     echo "${TZ}" > /etc/timezone; \
     sed -i 's/\$StateMode/ufu/g' /etc/yum.repos.d/UnionTechOS.repo; \
-    sed -i 's/Version: 39\.2\.0/Version: 2026.10.10/g' /usr/lib/python3.6/site-packages/setuptools-39.2.0.dist-info/METADATA 2>/dev/null || true; \
     \
     : "=== yum/dnf 网络调优：默认 timeout=30s 太短，minrate=1000 容易在低速链路上触发下载中止 ===" ; \
     : "境外 runner (尤其 arm64 QEMU) 访问 UOS 官方源常出现 SSL 断连(35)/空响应(52)/低速超时(28)," ; \
@@ -269,11 +285,22 @@ EXPOSE 9092 9093
 
 USER root
 
+# 修正 setuptools 的版本信息: 版本号取本次构建日期 (形如 2026.12.01), 每次构建都更新。
+# 这是最终镜像里真正生效的一处 (build-jsa 阶段的那层只影响中间镜像)。
+# 单独成层, 避免 build_date 每次都变导致下面的 yum 安装层缓存失效。
+RUN set -eux; \
+    setuptools_date="${build_date}"; \
+    if [ -z "${setuptools_date}" ]; then setuptools_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; fi; \
+    setuptools_date="$(printf '%s' "${setuptools_date}" | cut -c1-10 | tr '-' '.')"; \
+    echo "[setuptools] METADATA Version -> ${setuptools_date}"; \
+    sed -i -E "s/^Version: (39\.2\.0|[0-9]{4}\.[0-9]{2}\.[0-9]{2})/Version: ${setuptools_date}/" \
+        /usr/lib/python3.6/site-packages/setuptools-39.2.0.dist-info/METADATA 2>/dev/null || true; \
+    grep -H '^Version:' /usr/lib/python3.6/site-packages/setuptools-39.2.0.dist-info/METADATA 2>/dev/null || true
+
 # 运行时阶段只需 JRE (节省 ~100MB 体积); 但仍走单次 yum 会话合并策略
 RUN set -eux; \
     echo "${TZ}" > /etc/timezone; \
     sed -i 's/\$StateMode/ufu/g' /etc/yum.repos.d/UnionTechOS.repo; \
-    sed -i 's/Version: 39\.2\.0/Version: 2026.10.10/g' /usr/lib/python3.6/site-packages/setuptools-39.2.0.dist-info/METADATA 2>/dev/null || true; \
     \
     : "=== yum/dnf 网络调优 (境外 runner 访问 UOS 源易断, minrate=0 不因低速中止) ===" ; \
     if [ -f /etc/yum.conf ]; then \
