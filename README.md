@@ -142,6 +142,8 @@ helm install kafka ./charts/kafka -n middleware --create-namespace \
 
 `auth.protocol` 一个开关切四档：`PLAINTEXT`（无密码）/ `SASL_PLAINTEXT`（密码认证）/
 `SSL`（只加密）/ `SASL_SSL`（两者兼有）；SASL 支持 `PLAIN` 与 `SCRAM-SHA-256/512`。
+选中密码认证时 chart 已内置 **20 位、含特殊字符**的初始密码（`broker` / `admin` / `app`
+三个账号各一个），装完即可连接，正式环境再按 README 的步骤轮换。
 
 chart 只依赖镜像的 `KAFKA_*` 环境变量与 `CLUSTER_ID` 约定，因此 jvm / native 两个变体
 可以随时切换（`--set image.variant=native`）。完整参数与设计说明见

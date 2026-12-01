@@ -146,17 +146,31 @@ auth:
     mechanism: SCRAM-SHA-512
     # -- broker 之间互连使用的账号名
     interBrokerUsername: broker
-    # -- broker 互连账号的密码。留空则自动生成 24 位随机串，
-    #    helm upgrade 时从已存在的 Secret 读回，不会把在跑的集群打断。
-    interBrokerPassword: ""
-    # -- 客户端账号清单。password 留空同样自动生成并在升级时复用。
+    # ==========================================================================
+    # 密码：默认直接给一个 20 位、含特殊字符的初始密码，装完就能连，不用再去
+    # Secret 里翻随机串。三个账号各用各的，互不重复。
+    #
+    # 正式环境请务必改掉（见 README「认证与加密 → 初始密码」）：
+    #   - PLAIN 机制：改 values 后重启即生效；
+    #   - SCRAM 机制：用户已固化在集群元数据里，改 values 不生效，必须先在集群侧
+    #     用 kafka-configs --alter 轮换，再把 values 改成同一个值。
+    #
+    # 密码字符集限制（chart 会校验，不满足直接渲染失败）：
+    #   长度 >= 8；不能含空白、逗号、方括号、等号、双引号 ——
+    #   这些字符会破坏 STORAGE_FORMAT_ARGS 的参数切分或 --add-scram 的
+    #   [name=..,password=..] 解析，也会破坏 JAAS 里的 password=".."。
+    # 留空则随机生成 20 位（同样保证含特殊字符），升级时从已有 Secret 读回复用。
+    # ==========================================================================
+    # -- broker 互连账号密码（默认初始密码，20 位，含 @ 与 #）
+    interBrokerPassword: "Kafka@Broker2026#Aa1"
+    # -- 客户端账号清单。password 留空同样随机生成 20 位并在升级时复用。
     #    superUser: true 的账号在开启 authorization 后拥有全部权限。
     users:
       - username: admin
-        password: ""
+        password: "Kafka@Admin2026#Aa12"
         superUser: true
       - username: app
-        password: ""
+        password: "Kafka@App2026#Aa1234"
         superUser: false
   # ==========================================================================
   # ACL 鉴权（可选，仅在 SASL_* 下有意义）

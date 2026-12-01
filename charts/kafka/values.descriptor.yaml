@@ -235,11 +235,11 @@ descriptors:
     x-descriptors:
       - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:securityConfiguration'
       - 'urn:alm:descriptor:com.tectonic.ui:password'
-      - 'urn:alm:descriptor:com.tectonic.default:'
+      - 'urn:alm:descriptor:com.tectonic.default:Kafka@Broker2026#Aa1'
       - 'urn:alm:descriptor:label:en:Inter-broker Password'
       - 'urn:alm:descriptor:label:zh:broker 互连密码'
-      - 'urn:alm:descriptor:description:en:Leave empty to auto-generate; reused on upgrade'
-      - 'urn:alm:descriptor:description:zh:留空则自动生成 24 位随机密码并写入 Secret，helm upgrade 时复用，不会把在跑的集群打断'
+      - 'urn:alm:descriptor:description:en:20-char initial password with special characters; change it before production use'
+      - 'urn:alm:descriptor:description:zh:默认给一个 20 位、含特殊字符的初始密码，装完即可连；正式环境请改掉。长度至少 8 位，不能含空白、逗号、方括号、等号、双引号（会破坏启动参数与 JAAS 解析）。留空则随机生成 20 位并保证含特殊字符'
 
   - path: auth.authorization.enabled
     x-descriptors:

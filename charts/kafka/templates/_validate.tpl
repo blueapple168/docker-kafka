@@ -125,6 +125,31 @@
     {{- end -}}
     {{- $seen = append $seen $n -}}
   {{- end -}}
+  {{- /*
+     密码长度与字符集
+     太短的密码没有意义；含空白 / 逗号 / 方括号 / 等号 / 双引号的密码会直接
+     把启动参数或 JAAS 解析搞坏，而报错发生在 broker 启动阶段、日志里只剩
+     一句语法错误，很难反推到 values 上，所以在这里提前拦住。
+  */ -}}
+  {{- $pws := list (dict "who" "auth.sasl.interBrokerPassword" "val" (toString .Values.auth.sasl.interBrokerPassword)) -}}
+  {{- range $u := .Values.auth.sasl.users -}}
+    {{- $pws = append $pws (dict "who" (printf "auth.sasl.users[%s].password" (toString $u.username)) "val" (toString $u.password)) -}}
+  {{- end -}}
+  {{- range $p := $pws -}}
+    {{- if $p.val -}}
+      {{- if lt (len $p.val) 8 -}}
+        {{- fail (printf "\n[values 校验失败] %s 长度只有 %d 位，至少 8 位。\nchart 默认给的是 20 位初始密码，可以直接用，也可以换成你自己的。\n" $p.who (len $p.val)) -}}
+      {{- end -}}
+      {{- if regexMatch "\\s" $p.val -}}
+        {{- fail (printf "\n[values 校验失败] %s 含空白字符。\n密码会被拼进 STORAGE_FORMAT_ARGS（该变量按空白切分成参数），含空白会让 broker 启动失败。\n" $p.who) -}}
+      {{- end -}}
+      {{- range $bad := list "," "[" "]" "=" "\"" -}}
+        {{- if contains $bad $p.val -}}
+          {{- fail (printf "\n[values 校验失败] %s 含字符 %q。\n该字符会破坏 --add-scram 的 [name=..,password=..] 解析或 JAAS 里的 password=\"..\"。\n特殊字符请用 @ # ! %% ^ & * + - _ 这一类。\n" $p.who $bad) -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
   {{- if .Values.auth.authorization.enabled -}}
     {{- if not (include "kafka.superUsers" .) -}}
       {{- fail "\n[values 校验失败] 开启了 auth.authorization 但没有任何超级用户。\nsuper.users 为空时，开启 ACL 后连 broker 自己都无权操作元数据。\n请至少保留 inter-broker 账号（正常配置下会自动并入）。\n" -}}

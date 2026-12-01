@@ -235,13 +235,28 @@ helm install kafka ./charts/kafka -n middleware \
 helm install kafka ./charts/kafka -n middleware \
   --set auth.protocol=SSL --set tls.clientAuth=required
 
-# 4) 密码认证 + 加密（生产）
+# 4) 密码认证 + 加密（生产）。初始密码已内置，装完直接能用
 helm install kafka ./charts/kafka -n middleware \
-  --set auth.protocol=SASL_SSL \
-  --set auth.sasl.users[0].username=admin \
-  --set auth.sasl.users[0].password='Admin@12345' \
-  --set auth.sasl.users[0].superUser=true
+  --set auth.protocol=SASL_SSL
+
+# 5) 想自己定密码就写进 values 文件（20 位、含特殊字符；别用逗号/等号/引号）
+cat > my-values.yaml <<'YAML'
+auth:
+  protocol: SASL_SSL
+  sasl:
+    interBrokerPassword: My@Broker2026#Aa1
+    users:
+      - username: admin
+        password: My@Admin2026#Aa12
+        superUser: true
+      - username: app
+        password: My@App2026#Aa1234
+YAML
+helm install kafka ./charts/kafka -n middleware -f my-values.yaml
 ```
+
+> 改 `auth.sasl.users` 请用 values 文件，**不要用 `--set auth.sasl.users[0].password=...`** ——
+> `--set` 碰到列表下标会整个重建该数组，`username` 等字段会被丢掉，其余账号也会一起消失。
 
 选 `PLAINTEXT` 或 `SSL` 时 `auth.sasl` 整段被忽略，chart 不会渲染认证 Secret，
 容器里也不会出现任何 SASL 环境变量 —— 这就是"无密码"那一档的实现方式，
@@ -257,13 +272,39 @@ helm install kafka ./charts/kafka -n middleware \
 | `SCRAM-SHA-256` | 集群元数据（`__cluster_metadata`） | **改 values 不生效**，需 `kafka-configs --alter` | 不落配置文件 |
 | `SCRAM-SHA-512`（默认） | 同上 | 同上 | 摘要更强 |
 
-密码留空就自动生成（24 位随机串），并在 `helm upgrade` 时从已存在的 Secret 读回，
-不会把在跑的集群打断。取密码：
+### 初始密码：选中密码认证就已经给你了
+
+不需要先想密码 —— 只要把 `auth.protocol` 设成 `SASL_*`，chart 已经带好三个
+**20 位、含特殊字符**的初始密码，装完直接能连：
+
+| 账号 | 用途 | 默认密码 |
+| --- | --- | --- |
+| `broker` | broker 之间互连（集群内部） | `Kafka@Broker2026#Aa1` |
+| `admin` | 客户端，默认 `superUser: true` | `Kafka@Admin2026#Aa12` |
+| `app` | 客户端，示例业务账号 | `Kafka@App2026#Aa1234` |
+
+三条规则：
+
+- **长度**：至少 8 位，默认 20 位；
+- **特殊字符**：默认密码都含 `@` 与 `#`；把密码留空时随机生成的也是 20 位且
+  保证至少含一个特殊字符（`! @ # % ^ & * + - _` 之一）；
+- **字符集**：不能含空白、逗号、方括号、等号、双引号。这些字符会破坏
+  `STORAGE_FORMAT_ARGS` 的参数切分、`--add-scram` 的 `[name=..,password=..]`
+  解析，或 JAAS 里的 `password=".."` —— chart 会直接渲染失败并指出是哪个账号。
+
+取当前生效的密码：
 
 ```bash
 kubectl -n middleware get secret kafka-auth \
   -o jsonpath='{.data.credentials\.txt}' | base64 -d
 ```
+
+> **正式环境请改掉初始密码。** `PLAIN` 机制改完 values 重启即生效；
+> `SCRAM` 机制改 values **不生效**，必须按下一节的顺序在集群侧轮换。
+> `helm install` 时的 NOTES 也会提醒你当前还在用默认密码。
+
+把密码留空则随机生成 20 位（同样保证含特殊字符），并在 `helm upgrade` 时从
+已存在的 Secret 读回，不会把在跑的集群打断。
 
 ### SCRAM 的引导死锁，以及为什么改密码不生效
 
@@ -397,6 +438,7 @@ kubectl -n middleware exec -it kafka-0 -- /opt/kafka/bin/kafka-acls.sh \
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
 | 改了 `auth.sasl.*.password` 后客户端连不上 | SCRAM 用户已固化在元数据里，改 values 不生效 | 走 `kafka-configs --alter` 轮换 |
+| 渲染报「含字符 `,` / `=` / `"` / 空白」 | 这些字符会破坏 `--add-scram` 或 JAAS 解析 | 换用 `@ # ! % ^ & * + - _` 一类特殊字符 |
 | 外部客户端 TLS 握手失败（PKIX / no subject alternative names） | 自签证书的 SAN 只有集群内 Pod FQDN | 把外部域名加进 `tls.extraDnsNames` |
 | 初始化容器报"没有 openssl" | 镜像不带 openssl | 换镜像或设 `tls.initImage` |
 | 开启 ACL 后一切操作被拒 | 没有给账号授权 | 用 `kafka-acls.sh` 授权，或把账号设为超级用户 |
@@ -472,7 +514,8 @@ kafka-broker.middleware.svc.cluster.local:9092
 | `auth.protocol` | `PLAINTEXT` | `PLAINTEXT` / `SASL_PLAINTEXT` / `SSL` / `SASL_SSL` |
 | `auth.sasl.mechanism` | `SCRAM-SHA-512` | `PLAIN` / `SCRAM-SHA-256` / `SCRAM-SHA-512` |
 | `auth.sasl.interBrokerUsername` | `broker` | broker 互连账号，不能与客户端账号重名 |
-| `auth.sasl.users` | `admin` / `app` | 客户端账号，密码留空自动生成 |
+| `auth.sasl.interBrokerPassword` | `Kafka@Broker2026#Aa1` | broker 互连密码，20 位初始值，上线前改掉 |
+| `auth.sasl.users` | `admin` / `app` | 客户端账号，密码默认 20 位含特殊字符，留空则随机生成 |
 | `auth.authorization.enabled` | `false` | 启用 ACL 鉴权（默认拒绝） |
 | `auth.existingSecret` | `""` | 使用已有认证 Secret |
 | `tls.certSource` | `auto` | `auto` 自签 / `existing` 自备 |

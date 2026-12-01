@@ -36,6 +36,11 @@ Kafka 已部署（separated：controller {{ int .Values.controller.replicaCount 
 5) 安全配置（auth.protocol = {{ include "kafka.protocol" . }}）
 {{- if include "kafka.isSasl" . }}
    认证机制: {{ include "kafka.saslMechanism" . }}
+{{- if include "kafka.usingDefaultPassword" . }}
+   注意：当前仍在用 chart 内置的初始密码（20 位，见 values.yaml 的 auth.sasl.*）。
+         正式环境请改掉 —— PLAIN 机制改完重启即生效；SCRAM 机制改 values 不生效，
+         必须按下面「改密码不会生效」的步骤在集群侧同步轮换。
+{{- end }}
    账号清单: kubectl -n {{ $ns }} get secret {{ include "kafka.authSecretName" . }} \
              -o jsonpath='{.data.credentials\.txt}' | base64 -d
    {{- if include "kafka.isTls" . }}

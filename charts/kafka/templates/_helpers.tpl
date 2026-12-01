@@ -300,6 +300,43 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- join ";" (uniq $list) -}}
 {{- end -}}
 
+{{/*
+  随机密码：20 位，且保证至少含一个特殊字符
+
+  为什么不用 randAlphaNum 20：它只产出字母数字，凑不出特殊字符，
+  而"密码必须含特殊字符"是等保测评的常规要求，靠运气满足不了。
+
+  特殊字符集刻意收窄到 ! @ # % ^ & * + - _ ——
+  逗号、方括号、等号、双引号、空白都不能出现，它们会破坏
+  STORAGE_FORMAT_ARGS 的参数切分、--add-scram 的 [name=..,password=..]
+  解析，或 JAAS 里的 password=".."。
+*/}}
+{{- define "kafka.randomPassword" -}}
+{{- $specials := list "!" "@" "#" "%" "^" "&" "*" "+" "-" "_" -}}
+{{- $i := mod (atoi (randNumeric 4)) (len $specials) -}}
+{{- printf "%s%s%s" (randAlphaNum 12) (index $specials $i) (randAlphaNum 7) -}}
+{{- end -}}
+
+{{/*
+  是否仍在使用 chart 内置的初始密码（供 NOTES 提示用）
+
+  这里的三个字符串必须与 values.yaml 里 auth.sasl.* 的默认值保持一致。
+  改默认值的时候两处一起改，否则 NOTES 会漏报。
+*/}}
+{{- define "kafka.usingDefaultPassword" -}}
+{{- $defaults := list "Kafka@Broker2026#Aa1" "Kafka@Admin2026#Aa12" "Kafka@App2026#Aa1234" -}}
+{{- $hit := false -}}
+{{- if has (toString .Values.auth.sasl.interBrokerPassword) $defaults -}}
+{{- $hit = true -}}
+{{- end -}}
+{{- range $u := .Values.auth.sasl.users -}}
+{{- if has (toString $u.password) $defaults -}}
+{{- $hit = true -}}
+{{- end -}}
+{{- end -}}
+{{- if $hit -}}true{{- end -}}
+{{- end -}}
+
 {{/* 监听器名字与安全协议映射：留空则按 auth.protocol 派生 */}}
 {{- define "kafka.listenerProtocolMap" -}}
 {{- if .Values.kafka.listenerSecurityProtocolMap -}}
