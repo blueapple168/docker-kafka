@@ -346,10 +346,10 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
   TLS 证书参数
 
   certSource=auto      → chart 用 Helm 内置的 genCA/genSignedCert 生成 PEM 证书，
-                         每个 Pod 一份独立私钥，挂到 /etc/kafka/secrets 下。
-                         PEM 类型不需要 keytool，native 变体同样可用。
+                         一个角色一张证书（SAN 通配该角色全部 Pod 的 FQDN），
+                         再由初始化容器转成 PKCS12 落到 /etc/kafka/secrets。
   certSource=existing  → 用户自备 Secret，文件名/类型全部按 values 指定，
-                         默认值沿用官方镜像的 JKS 约定。
+                         默认值沿用官方镜像的 PKCS12 约定。
 --------------------------------------------------------------------------- */}}
 {{- define "kafka.tlsAuto" -}}
 {{- if ne (toString .Values.tls.certSource) "existing" -}}true{{- end -}}
