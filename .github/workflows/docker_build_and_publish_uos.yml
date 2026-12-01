@@ -25,7 +25,13 @@
 # 触发:
 #   1) push 到 trunk 分支 (本仓库主分支), 且 docker/jvm/** / docker/native/** / docker/server.properties
 #      / docker/common-scripts/** / docker/resources/** 或本 workflow 文件变更
-#   2) workflow_dispatch 手动触发 (可选指定 kafka_url 与 image_tag,留空使用默认 ${KAFKA_VERSION}{suffix})
+#   2) schedule 每日定时 (01:17 UTC / 09:17 CST): 探测上游 Kafka 4.x 最新正式版,
+#      仅当该版本的镜像尚未发布时才构建 —— 官方发版后镜像自动跟随, 无需人工干预
+#   3) workflow_dispatch 手动触发 (可选指定 kafka_version / kafka_url / image_tag)
+#
+# Kafka 版本不再是写死的常量: 由 resolve-version job 统一解析后向下游传递。
+#   优先级: workflow_dispatch 输入 > downloads.apache.org 目录列表 > 兜底常量
+#   定时触发时先查 ghcr 是否已有 <ver>-uos 与 <ver>-native-uos, 两者都在则跳过构建
 #
 # 仓库 Secrets (可选, 仅作兜底; jvm 变体使用, native 变体忽略):
 #   - JDK_TARBALL_SHA256_X86_64 / JDK_TARBALL_SHA256_AARCH64
@@ -54,10 +60,18 @@ on:
       - 'docker/common-scripts/**'
       - 'docker/resources/**'
       - '.github/workflows/docker_build_and_publish_uos.yml'
+  schedule:
+    # 每天 01:17 UTC (北京时间 09:17) 探测上游新版本。
+    # 避开整点: GitHub 的定时任务在整点前后排队最严重, 偏移到 17 分可显著降低延迟。
+    - cron: '17 1 * * *'
   workflow_dispatch:
     inputs:
+      kafka_version:
+        description: 'Kafka 版本号 (留空则自动取上游 4.x 最新正式版)'
+        required: false
+        default: ''
       kafka_url:
-        description: Kafka tgz URL (留空使用默认 ${KAFKA_VERSION} release URL)
+        description: Kafka tgz URL (留空按解析到的版本自动拼接)
         required: false
         default: ''
       image_tag:
@@ -66,6 +80,150 @@ on:
         default: ''
 
 jobs:
+  # ── 上游版本跟踪 ────────────────────────────────────────────────
+  # 解析目标 Kafka 版本、校验 tarball 与签名可下载, 并判断是否真的需要构建。
+  # 后续三个 job 的版本号全部取自本 job 的 outputs, 不再各自维护常量。
+  resolve-version:
+    name: Resolve upstream Kafka version
+    if: github.repository_id == '1412943752'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      url: ${{ steps.resolve.outputs.url }}
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      reason: ${{ steps.resolve.outputs.reason }}
+    env:
+      # 上游目录列表解析失败时的兜底版本 (正常路径不会用到, 仅防网络抖动导致空版本号)
+      FALLBACK_KAFKA_VERSION: '4.4.0'
+      # 只跟踪这个主版本线。上游若发布 5.x, 本流水线仍停留在 4.x, 需人工改此值。
+      TRACK_MAJOR: '4'
+      IMAGE_REPO_PATH: 'blueapple168/kafka'
+    steps:
+      - name: Resolve version, tarball URL and build decision
+        id: resolve
+        # 用户输入经 env 传入而非直接插值进脚本: 避免 workflow_dispatch 的输入被当作 shell 代码执行
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.kafka_version }}
+        run: |
+          set -euo pipefail
+          upstream_base='https://downloads.apache.org/kafka'
+          archive_base='https://archive.apache.org/dist/kafka'
+          accept='application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json'
+
+          # ── 1) 版本号 ──────────────────────────────────────────
+          # downloads.apache.org 只放当前受支持的正式版 (RC 在 dist.apache.org/repos/dist/dev),
+          # 因此目录列表里出现的 X.Y.Z 一定是正式发布版, 不需要再过滤 -rc/-scala 之类后缀。
+          version="${INPUT_VERSION:-}"
+          origin='workflow_dispatch 输入'
+          if [ -z "${version}" ]; then
+            origin="${upstream_base}"
+            listing=$(curl -fsSL --retry 3 --retry-delay 5 --max-time 60 "${upstream_base}/" || true)
+            version=$(printf '%s' "${listing}" \
+                      | grep -oE "href=\"${TRACK_MAJOR}\.[0-9]+\.[0-9]+/\"" \
+                      | sed -E 's/href="([^"]+)\/"/\1/' \
+                      | sort -V | tail -n1 || true)
+            if [ -z "${version}" ]; then
+              echo "::warning::无法从 ${upstream_base} 解析 ${TRACK_MAJOR}.x 正式版, 回退到兜底常量 ${FALLBACK_KAFKA_VERSION}"
+              version="${FALLBACK_KAFKA_VERSION}"
+              origin='兜底常量'
+            fi
+          fi
+
+          # 版本号会拼进 URL 与 shell 命令, 先做严格格式校验
+          if ! printf '%s' "${version}" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::版本号格式非法: '${version}' (期望 X.Y.Z)"
+            exit 1
+          fi
+          echo "解析到版本: ${version} (来源: ${origin})"
+
+          # ── 2) tarball 文件名 ──────────────────────────────────
+          # 从版本目录页读取真实文件名: Kafka 的 Scala 二进制版本号 (2.13) 随大版本变化过,
+          # 写死会在跨大版本时 404。取不到时按当前约定 (kafka_2.13-<ver>.tgz) 兜底。
+          page=$(curl -fsSL --retry 3 --retry-delay 5 --max-time 60 "${upstream_base}/${version}/" || true)
+          tarball=$(printf '%s' "${page}" \
+                    | grep -oE "kafka_[0-9]+\.[0-9]+-${version//./\\.}\.tgz" \
+                    | sort -u | head -n1 || true)
+          if [ -z "${tarball}" ]; then
+            tarball="kafka_2.13-${version}.tgz"
+            echo "::notice::目录页未列出 tarball, 按约定使用 ${tarball}"
+          fi
+
+          # ── 3) 下载地址 ────────────────────────────────────────
+          # 当前版本在 downloads, 历史版本会被搬到 archive; 两处都探测。
+          # Dockerfile 除 .tgz 外还会下载 .tgz.asc 做 PGP 校验, 因此两者都必须 200。
+          url=''
+          for base in "${upstream_base}" "${archive_base}"; do
+            candidate="${base}/${version}/${tarball}"
+            code=$(curl -sIL --retry 2 --max-time 60 -o /dev/null -w '%{http_code}' "${candidate}" || true)
+            asc=$(curl -sIL --retry 2 --max-time 60 -o /dev/null -w '%{http_code}' "${candidate}.asc" || true)
+            echo "探测 ${candidate} -> tgz=${code} asc=${asc}"
+            if [ "${code}" = '200' ] && [ "${asc}" = '200' ]; then
+              url="${candidate}"
+              break
+            fi
+          done
+          if [ -z "${url}" ]; then
+            echo "::error::${version} 的 tarball 或签名在 downloads / archive 上均不可下载"
+            echo "::error::期望存在 ${tarball} 与 ${tarball}.asc; 请检查上游是否已撤销该版本"
+            exit 1
+          fi
+          echo "tarball: ${url}"
+
+          # ── 4) 是否需要构建 ────────────────────────────────────
+          # 定时触发: 两个变体镜像都已存在则跳过 (这就是"有新版本才构建"的判定点)。
+          # push / 手动触发: 一律构建 —— 代码变更必须重新验证, 手动触发本就是人要求构建。
+          event="${GITHUB_EVENT_NAME}"
+          should_build='true'
+          reason='非定时触发 (代码变更或手动触发), 始终构建'
+          if [ "${event}" = 'schedule' ]; then
+            token=$(curl -fsSL --retry 3 --max-time 30 \
+                      "https://ghcr.io/token?scope=repository:${IMAGE_REPO_PATH}:pull&service=ghcr.io" \
+                    | jq -r '.token // empty' || true)
+            if [ -z "${token}" ]; then
+              # 探测不了就保守构建, 宁可多跑一次也不能漏掉上游新版本
+              echo "::warning::无法获取 ghcr 匿名 token, 无法判断镜像是否已存在, 按需构建处理"
+              reason='registry 不可读, 保守构建'
+            else
+              missing=''
+              for suffix in uos native-uos; do
+                tag="${version}-${suffix}"
+                code=$(curl -s --retry 2 --max-time 30 -o /dev/null -w '%{http_code}' \
+                         -H "Authorization: Bearer ${token}" -H "Accept: ${accept}" \
+                         "https://ghcr.io/v2/${IMAGE_REPO_PATH}/manifests/${tag}" || true)
+                echo "ghcr ${IMAGE_REPO_PATH}:${tag} -> HTTP ${code}"
+                [ "${code}" = '200' ] || missing="${missing} ${tag}"
+              done
+              if [ -z "${missing}" ]; then
+                should_build='false'
+                reason="${version} 的 jvm / native 镜像均已发布, 无需重建"
+              else
+                reason="镜像缺失:${missing}"
+              fi
+            fi
+          fi
+
+          {
+            echo "version=${version}"
+            echo "url=${url}"
+            echo "should_build=${should_build}"
+            echo "reason=${reason}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "::notice::版本 ${version} | 构建=${should_build} | ${reason}"
+          {
+            echo "### 上游版本跟踪"
+            echo "| 项 | 值 |"
+            echo "| --- | --- |"
+            echo "| 触发事件 | ${event} |"
+            echo "| 目标版本 | ${version} |"
+            echo "| 版本来源 | ${origin} |"
+            echo "| tarball | \`${url}\` |"
+            echo "| 是否构建 | ${should_build} |"
+            echo "| 判定依据 | ${reason} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
   build-and-publish:
     # 只在"本仓库"跑, 避免 fork 出去后别人的 push 也触发构建/推送 ghcr。
     # 用 github.repository_id 而非 github.repository (名字):
@@ -73,7 +231,12 @@ jobs:
     # 名字判断 `github.repository == 'blueapple168/kafka'` 会变成 false,
     # 导致整个 job 被静默 skip (run 38125744388 就是这样被跳过的)。
     # repository_id 是数字 ID, 改名不变, 更稳。
-    if: github.repository_id == '1412943752'
+    #
+    # 另需 resolve-version 判定需要构建: 定时触发且镜像已存在时整条流水线只跑探测 job。
+    needs: resolve-version
+    if: |
+      github.repository_id == '1412943752'
+      && needs.resolve-version.outputs.should_build == 'true'
     # 按目标平台选择 runner 架构:
     #   amd64 -> ubuntu-latest (x64)     原生构建
     #   arm64 -> ubuntu-24.04-arm (arm64) 原生构建
@@ -112,9 +275,9 @@ jobs:
     # 超时即明确 failure, 比"永远 in_progress"更利于排查。
     timeout-minutes: 150
     env:
-      # Kafka 版本号集中维护: 升级 Kafka 时只需改这一处,
-      #   KAFKA_TARBALL_URL 与 IMAGE_TAG 默认值会在 Resolve 步骤里据此拼接
-      KAFKA_VERSION: '4.3.1'
+      # 版本号由 resolve-version 统一解析 (上游最新 4.x / 手动指定),
+      # 本 job 与 merge-manifest、update-readme 共用同一个值, 不会错配。
+      KAFKA_VERSION: ${{ needs.resolve-version.outputs.version }}
       # Temurin tarball 镜像根, 与 docker/jvm/Dockerfile-uos 的 ARG JAVA_MIRROR_BASE_URL 保持同一来源
       JAVA_MIRROR_BASE_URL: 'https://mirrors.tuna.tsinghua.edu.cn/Adoptium/25'
     steps:
@@ -144,17 +307,24 @@ jobs:
 
       - name: Resolve Kafka URL
         id: kafka-url
+        env:
+          INPUT_KAFKA_URL: ${{ github.event.inputs.kafka_url }}
+          RESOLVED_URL: ${{ needs.resolve-version.outputs.url }}
         run: |
-          kafka_url="${{ github.event.inputs.kafka_url }}"
+          # 手动输入优先 (允许指向内网镜像站), 否则用 resolve-version 已校验过的官方地址
+          kafka_url="${INPUT_KAFKA_URL:-}"
           if [ -z "$kafka_url" ]; then
-            kafka_url="https://archive.apache.org/dist/kafka/${KAFKA_VERSION}/kafka_2.13-${KAFKA_VERSION}.tgz"
+            kafka_url="${RESOLVED_URL}"
           fi
           echo "url=$kafka_url" >> "$GITHUB_OUTPUT"
+          echo "kafka_url=$kafka_url (version=${KAFKA_VERSION})"
 
       - name: Resolve image tag
         id: image-tag
+        env:
+          INPUT_IMAGE_TAG: ${{ github.event.inputs.image_tag }}
         run: |
-          image_tag="${{ github.event.inputs.image_tag }}"
+          image_tag="${INPUT_IMAGE_TAG:-}"
           if [ -z "$image_tag" ]; then
             if [ "${{ matrix.variant }}" = "native" ]; then
               image_tag="${KAFKA_VERSION}-native-uos"
@@ -377,8 +547,12 @@ jobs:
   # 合并前显式检查两个 arch tag 是否都已存在于 registry, 缺一即跳过并给出提示。
   merge-manifest:
     # 与 build-and-publish 同样用数字 repository_id 判断 (改名免疫)。
-    if: ${{ always() && github.repository_id == '1412943752' }}
-    needs: build-and-publish
+    # 未真正执行构建 (定时触发判定为"镜像已存在") 时无需合并, 一并跳过。
+    if: |
+      always()
+      && github.repository_id == '1412943752'
+      && needs.resolve-version.outputs.should_build == 'true'
+    needs: [resolve-version, build-and-publish]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -388,12 +562,14 @@ jobs:
       matrix:
         variant: [jvm, native]
     env:
-      KAFKA_VERSION: '4.3.1'
+      KAFKA_VERSION: ${{ needs.resolve-version.outputs.version }}
     steps:
       - name: Resolve image tag
         id: image-tag
+        env:
+          INPUT_IMAGE_TAG: ${{ github.event.inputs.image_tag }}
         run: |
-          image_tag="${{ github.event.inputs.image_tag }}"
+          image_tag="${INPUT_IMAGE_TAG:-}"
           if [ -z "$image_tag" ]; then
             if [ "${{ matrix.variant }}" = "native" ]; then
               image_tag="${KAFKA_VERSION}-native-uos"
@@ -453,21 +629,22 @@ jobs:
   # paths 过滤内, 不会自触发。
   update-readme:
     name: Update README image table
-    needs: [build-and-publish, merge-manifest]
+    needs: [resolve-version, build-and-publish, merge-manifest]
     if: |
       always()
       && github.repository_id == '1412943752'
       && github.ref == 'refs/heads/trunk'
+      && needs.resolve-version.outputs.should_build == 'true'
       && needs.build-and-publish.result == 'success'
       && needs.merge-manifest.result == 'success'
     runs-on: ubuntu-latest
     # 文档同步失败不应把"镜像已发布成功"的结论判负, 因此不阻断整体结果;
-    # 失败会以 job 状态与 step summary 呈现, 便于事后补录 (见 README 5.4)。
+    # 失败会以 job 状态与 step summary 呈现, 便于事后补录 (见 README 5.5)。
     continue-on-error: true
     permissions:
       contents: write
     env:
-      KAFKA_VERSION: '4.3.1'
+      KAFKA_VERSION: ${{ needs.resolve-version.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5

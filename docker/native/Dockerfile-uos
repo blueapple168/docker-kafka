@@ -47,8 +47,11 @@
 #     切换 USER appuser -> CMD /etc/kafka/docker/run
 #
 # 版本对齐: GraalVM 25 (官方固定) + Apache Kafka 4.x (官方要求 Java 17+,GraalVM 25 自带 JDK 25)
+#
+# KAFKA_VERSION 默认值仅供本地直接 docker build 使用;
+# CI 由 resolve-version job 探测上游 4.x 最新正式版后通过 --build-arg 覆盖。
 
-ARG KAFKA_VERSION=4.3.1
+ARG KAFKA_VERSION=4.4.0
 ARG BASE_IMAGE_TAG=uos-server-20-1070a:latest
 
 ############################################

@@ -33,7 +33,8 @@
 | `4.3.1-uos` | jvm | 4.3.1 | linux/amd64, linux/arm64 | `sha256:5be87d81e2817f0a` | 2026-11-08 07:58 |
 <!-- IMAGE-TAGS:END -->
 
-> 上表由流水线在镜像发布成功后自动写入（见 [5.4 README 维护约定](#54-readme-维护约定)），请勿手工修改表格内容。
+> 上表由流水线在镜像发布成功后自动写入（见 [5.5 README 维护约定](#55-readme-维护约定)），请勿手工修改表格内容。
+> 新版本由每日定时任务自动发现并追加（见 [5.2 上游版本自动跟踪](#52-上游版本自动跟踪)），无需人工干预。
 
 | 变体 | 说明 | 适用场景 |
 | --- | --- | --- |
@@ -133,25 +134,61 @@ docker exec -it kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhos
 
 | 触发方式 | 条件 |
 | --- | --- |
-| 自动 | push 到 `trunk`，且改动命中 `docker/jvm/**`、`docker/native/**`、`docker/launch`、`docker/jsa_launch`、`docker/server.properties`、`docker/common-scripts/**`、`docker/resources/**` 或本工作流文件 |
-| 手动 | `workflow_dispatch`，可选覆盖 `kafka_url` 与 `image_tag` |
+| 定时（上游跟踪） | 每天 `01:17 UTC`（北京时间 `09:17`）探测 Apache Kafka **4.x 最新正式版**；该版本镜像尚未发布时自动构建，已发布则跳过 |
+| 自动（代码变更） | push 到 `trunk`，且改动命中 `docker/jvm/**`、`docker/native/**`、`docker/launch`、`docker/jsa_launch`、`docker/server.properties`、`docker/common-scripts/**`、`docker/resources/**` 或本工作流文件 |
+| 手动 | `workflow_dispatch`，可覆盖 `kafka_version`、`kafka_url` 与 `image_tag` |
 
 > `update-readme` 仅在 `trunk` 分支且构建与 manifest 合并均成功时执行；其他分支或部分平台失败时不会写入文档。
 
-流水线结构（matrix 拆分为独立 job，互不牵连）：
+流水线结构（第一个 job 做版本决策，其余三个按 matrix 拆分，互不牵连）：
 
 ```
-build-and-publish (variant × platform)     merge-manifest (variant)      update-readme
-  jvm    × amd64  →  ${tag}-amd64   ┐
-  jvm    × arm64  →  ${tag}-arm64   ├→  合成 multi-arch manifest  →   写入 README 镜像清单
-  native × amd64  →  ${tag}-amd64   │      ghcr.io/...:${tag}
-  native × arm64  →  ${tag}-arm64   ┘
+resolve-version           build-and-publish (variant × platform)     merge-manifest      update-readme
+  探测上游 4.x 最新版  →    jvm    × amd64  →  ${tag}-amd64   ┐
+  校验 tgz + .asc      →    jvm    × arm64  →  ${tag}-arm64   ├→  合成 multi-arch  →   写入 README
+  判断是否需要构建      →    native × amd64  →  ${tag}-amd64   │      manifest          镜像清单
+                            native × arm64  →  ${tag}-arm64   ┘
 ```
 
+- `resolve-version` 判定「无需构建」时，后三个 job 全部跳过，整次运行只消耗约 1 分钟。
 - arm64 使用原生 `ubuntu-24.04-arm` runner，不走 QEMU 模拟（QEMU 下 native-image 编译可达数小时）。
 - 每个 job 完成后执行 Trivy 扫描（CRITICAL/HIGH），报告作为 artifact 上传；`exit-code: 0`，即**扫描不阻断发布**，由人工审查。
 
-### 5.2 本地构建
+### 5.2 上游版本自动跟踪
+
+Kafka 版本号不再是写死在 workflow 里的常量，而是由 `resolve-version` job 解析后传给下游三个 job，避免多处维护导致错配。
+
+**版本解析优先级**
+
+| 顺序 | 来源 | 说明 |
+| --- | --- | --- |
+| 1 | `workflow_dispatch` 的 `kafka_version` 输入 | 人工指定，优先级最高；适合内网或回溯构建 |
+| 2 | `https://downloads.apache.org/kafka/` 目录列表 | 只放当前受支持的**正式版**（RC 在 `dist.apache.org/repos/dist/dev`），因此 `href="4.x.y/"` 一定可用；取 `sort -V` 最大值 |
+| 3 | 兜底常量 `FALLBACK_KAFKA_VERSION` | 仅当上游目录不可达时使用，防止网络抖动导致空版本号 |
+
+**只跟 4.x**：`TRACK_MAJOR: '4'` 是显式常量。上游若发布 5.0，本流水线仍停留在 4.x，需人工改这一个值才会跟进。
+
+**构建判定**（这就是「有新版本才构建」的落点）
+
+| 触发事件 | 判定 |
+| --- | --- |
+| `schedule` | 查 ghcr 是否已有 `<ver>-uos` 与 `<ver>-native-uos`；**两者都在则跳过**，缺任一即构建 |
+| `push` / `workflow_dispatch` | 一律构建 —— 代码变更必须重新验证，手动触发本就是人要求构建 |
+
+**构建前的前置校验**（失败即明确报错，不进入漫长的镜像构建）
+
+- 版本号必须匹配 `^[0-9]+\.[0-9]+\.[0-9]+$`（它会被拼进 URL 与命令，防注入）。
+- tarball 文件名从版本目录页实时读取（Kafka 的 Scala 二进制版本号曾随大版本变化，写死会 404），取不到时按 `kafka_2.13-<ver>.tgz` 兜底。
+- `.tgz` 与 `.tgz.asc` 必须同时可下载（Dockerfile 会做 PGP 校验）；当前版本在 `downloads.apache.org`，历史版本会被搬到 `archive.apache.org`，两处依次探测。
+
+**运维要点**
+
+- GitHub 的 `schedule` 在整点前后排队最严重，故取 `01:17 UTC`；实际触发可能延迟数分钟至数十分钟，属正常。
+- 公共仓库若连续 60 天无提交，GitHub 会自动停用定时工作流，需在 Actions 页面手动 Re-enable。
+- 每次运行的判定依据（目标版本、版本来源、是否构建、缺失的 tag）都会写入该 run 的 Summary，便于回溯。
+- 上游新版本若因配置结构变化导致构建失败，流水线会红；此时用 `workflow_dispatch` 指定旧版本号可先恢复发布，再单独修适配。
+
+### 5.3 本地构建
 
 ```bash
 # jvm 变体（本地手动构建时才需要手工指定版本与摘要）
@@ -179,19 +216,30 @@ docker buildx build \
 > 基础镜像可用 `--build-arg BASE_IMAGE_TAG=<repo>:<tag>` 替换；JDK 镜像站可用 `--build-arg JAVA_MIRROR_BASE_URL=...` 替换（华为云 / 阿里云等）。
 > 本地构建未传 `JDK_TARBALL_SHA256_*` / `JRE_TARBALL_SHA256_*` 时，Dockerfile 只告警并跳过 SHA256 校验（CI 会自动解析并强制校验）。
 
-### 5.3 新版本发布流程
+### 5.4 新版本发布流程
 
-发布新 Kafka 版本时，**必须构建镜像并同步 README**，按以下顺序执行：
+**常规路径：什么都不用做。** 上游发布 4.x 新版本后，次日 `01:17 UTC` 的定时任务会自动发现、构建、合成 manifest、更新 README。
 
-| 步骤 | 操作 | 说明 |
+| 步骤 | 执行方 | 操作 |
 | --- | --- | --- |
-| 1 | 修改 `docker_build_and_publish_uos.yml` 中的 `KAFKA_VERSION` | 版本号集中维护，仅此一处 |
-| 2 | push 到 `trunk`，或手动触发 `workflow_dispatch` | 手动触发可同时指定 `kafka_url`（如内网归档地址） |
-| 3 | 流水线自动解析 Temurin 版本与 SHA256 | 从镜像目录页取版本、从 Adoptium 官方 API 取摘要，**无需手工维护 4 个 Secrets** |
-| 4 | 构建 → 推送 → 合成多架构 manifest | 产物 tag：`${KAFKA_VERSION}-uos` / `${KAFKA_VERSION}-native-uos` |
-| 5 | `update-readme` job 自动更新 README 镜像清单 | 表格由脚本写入并提交，提交信息带 `[skip ci]` |
+| 1 | 定时任务 | 从 `downloads.apache.org/kafka/` 取 4.x 最大版本号 |
+| 2 | 定时任务 | 校验 `.tgz` 与 `.tgz.asc` 可下载，解析真实 tarball 文件名 |
+| 3 | 定时任务 | 查 ghcr：`<ver>-uos` / `<ver>-native-uos` 是否已存在，两者都在则结束 |
+| 4 | 流水线 | 自动解析 Temurin 版本与 SHA256（从镜像目录页取版本、从 Adoptium API 取摘要，**无需维护 4 个 Secrets**） |
+| 5 | 流水线 | 构建 → 推送 → 合成多架构 manifest，产物 tag：`<ver>-uos` / `<ver>-native-uos` |
+| 6 | 流水线 | `update-readme` 更新镜像清单并提交（提交信息带 `[skip ci]`） |
 
-### 5.4 README 维护约定
+**需要人工介入的三种情况**
+
+| 情况 | 操作 |
+| --- | --- |
+| 想立即构建，不等定时任务 | Actions → 本工作流 → Run workflow，`kafka_version` 留空即取最新 4.x |
+| 指定某个版本（回溯 / 内网归档） | Run workflow，填 `kafka_version`（如 `4.3.1`）与可选 `kafka_url` |
+| 上游新版本构建失败 | 先用 `workflow_dispatch` 指定旧版本恢复发布，再按报错修 `docker/` 下的适配代码 |
+
+> 主版本升级（4.x → 5.x）不会自动发生：需人工把 workflow 里的 `TRACK_MAJOR` 改成新主版本，并复核 Dockerfile 的 JDK/GraalVM 版本要求。
+
+### 5.5 README 维护约定
 
 README 中的镜像清单被一对标记包裹：起始标记 `<!-- IMAGE-TAGS:BEGIN -->` 与结束标记 `<!-- IMAGE-TAGS:END -->`，**两者之间的内容全部由脚本生成**。
 
@@ -256,6 +304,8 @@ git merge apache/trunk
 | --- | --- | --- |
 | `.github/workflows/build.yml` | `load-catalog` 增加 `test-catalog` 分支探测；`update-test-catalog` 增加 `!github.event.repository.fork` 守卫 | 保留本地守卫，否则 fork 无 `test-catalog` 分支会让整个 CI 报红 |
 | `.github/workflows/ci-complete.yml` | build scan 空矩阵与 Develocity 未配置时跳过发布 | 保留，否则 `workflow_run` 会因空矩阵判负 |
+| `.github/workflows/docker_build_and_publish_uos.yml` | 新增 `resolve-version` job（上游跟踪 + 定时触发）、`schedule` 触发器、`update-readme` job | 保留，否则上游发版后镜像不再自动跟随 |
+| `.github/scripts/update-readme.py` | 新增文件（上游无），README 镜像清单生成器 | 一般不冲突 |
 | `README.md` | 本文件（国产化说明 + 镜像清单区块） | 冲突时**保留本地版本**，再手工补齐上游新增的开发构建章节 |
 | `docker/jvm/Dockerfile-uos`、`docker/native/Dockerfile-uos` | 新增文件（上游无） | 一般不冲突 |
 

@@ -40,8 +40,12 @@
 #     -> 创建 appuser 与目录 -> 切换 USER appuser -> CMD /etc/kafka/docker/run
 #
 # 版本对齐: OpenJDK 25.0.x 对齐官方 eclipse-temurin:25-jre-alpine (Kafka 4.x 要求 Java 17+)
+#
+# KAFKA_VERSION 默认值仅供本地直接 docker build 使用;
+# CI 由 docker_build_and_publish_uos.yml 的 resolve-version job 探测上游 4.x 最新正式版后
+# 通过 --build-arg 覆盖, 因此发新版时无需改这里 (见 README「上游版本跟踪」)。
 
-ARG KAFKA_VERSION=4.3.1
+ARG KAFKA_VERSION=4.4.0
 ARG BASE_IMAGE_TAG=uos-server-20-1070a:latest
 # 版本号需与清华镜像 Adoptium/25 目录下实际存在的 tarball 完全一致,
 # 否则 wget 会 404。当前镜像上提供的是 25.0.5_8 (见目录页 / SHA256SUMS)。
