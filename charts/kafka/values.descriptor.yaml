@@ -51,17 +51,17 @@ descriptors:
     x-descriptors:
       - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:basicConfiguration'
       - 'urn:alm:descriptor:com.tectonic.ui:text'
-      - 'urn:alm:descriptor:com.tectonic.default:ghcr.io'
+      - 'urn:alm:descriptor:com.tectonic.default:mcr.dev.mop.cnpc:8443'
       - 'urn:alm:descriptor:label:en:Registry Address'
       - 'urn:alm:descriptor:label:zh:镜像仓库地址'
       - 'urn:alm:descriptor:description:en:Image registry address, leave empty to use repository directly'
-      - 'urn:alm:descriptor:description:zh:镜像仓库地址，留空则直接用镜像名拉取。换成内网私有仓库时改这里即可'
+      - 'urn:alm:descriptor:description:zh:镜像仓库地址，默认指向 CNPC 内网制品库，离线环境开箱可用；留空则直接用镜像名拉取（本地导入镜像）。公网环境改成 ghcr.io'
 
   - path: image.repository
     x-descriptors:
       - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:basicConfiguration'
       - 'urn:alm:descriptor:com.tectonic.ui:text'
-      - 'urn:alm:descriptor:com.tectonic.default:blueapple168/kafka'
+      - 'urn:alm:descriptor:com.tectonic.default:library/kafka'
       - 'urn:alm:descriptor:label:en:Image Repository'
       - 'urn:alm:descriptor:label:zh:镜像名称'
       - 'urn:alm:descriptor:description:en:Image repository, e.g. library/kafka'
@@ -85,8 +85,8 @@ descriptors:
       - 'urn:alm:descriptor:com.tectonic.default:'
       - 'urn:alm:descriptor:label:en:Image Tag'
       - 'urn:alm:descriptor:label:zh:镜像版本'
-      - 'urn:alm:descriptor:description:en:Leave empty to derive from appVersion + variant, e.g. 4.4.0-uos / 4.4.0-native-uos'
-      - 'urn:alm:descriptor:description:zh:留空则按 chart 的 appVersion 与镜像变体自动推导：jvm → 4.4.0-uos，native → 4.4.0-native-uos。手工指定可锁定到某个历史版本'
+      - 'urn:alm:descriptor:description:en:Leave empty to derive from appVersion + variant, e.g. 4.3.2-uos / 4.3.2-native-uos'
+      - 'urn:alm:descriptor:description:zh:留空则按 chart 的 appVersion 与镜像变体自动推导：jvm → 4.3.2-uos，native → 4.3.2-native-uos。写死 tag 后 image.variant 就不再影响 tag，切换变体需手改 tag；手工指定可锁定到某个历史版本'
 
   - path: image.digest
     x-descriptors:

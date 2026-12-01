@@ -11,7 +11,8 @@ Apache Kafka 的 Helm chart，面向国产信创环境（统信 UOS Server 20 / 
 | `separated` | controller 仲裁组 + broker 分离 | 3 + 3 | 生产环境，可分别扩缩容与资源隔离 |
 
 镜像**完全可替换**：`image.registry` / `repository` / `variant` / `tag` / `digest`
-都能覆盖，换成内网私有仓库里任意一份「沿用官方 apache/kafka 4.x docker 目录结构」的镜像即可。
+都能覆盖，换成任意一份「沿用官方 apache/kafka 4.x docker 目录结构」的镜像即可。
+默认指向 CNPC 内网制品库 `mcr.dev.mop.cnpc:8443/library/kafka:4.3.2-uos`，离线环境开箱可用。
 
 安全能力内置且可组合：`auth.protocol` 一个开关切四档
 （`PLAINTEXT` 无密码 / `SASL_PLAINTEXT` 密码认证 / `SSL` 只加密 / `SASL_SSL` 两者兼有），
@@ -20,12 +21,21 @@ SASL 支持 `PLAIN` 与 `SCRAM-SHA-256/512`，TLS 证书可由 chart 自签
 
 ## 基础镜像
 
-默认指向 [docker-kafka](https://github.com/blueapple168/docker-kafka) 里由 CI 构建的国产化镜像：
+默认从 CNPC 内网制品库拉取 `mcr.dev.mop.cnpc:8443/library/kafka`，
+镜像本体是 [docker-kafka](https://github.com/blueapple168/docker-kafka) 里由 CI 构建、
+再同步进内网的国产化镜像：
 
-| 变体 | 镜像 tag | 内容 |
+| 变体 | 完整镜像 | 内容 |
 | --- | --- | --- |
-| `jvm` | `4.4.0-uos` | 统信 UOS Server 20 1070a + Temurin JRE 25 + Kafka 4.4.0（含完整 `bin/*.sh` 工具） |
-| `native` | `4.4.0-native-uos` | 统信 UOS Server 20 1070a + GraalVM AOT 原生二进制（无 JVM，启动快、内存占用低） |
+| `jvm` | `mcr.dev.mop.cnpc:8443/library/kafka:4.3.2-uos` | 统信 UOS Server 20 1070a + Temurin JRE 25 + Kafka 4.3.2（含完整 `bin/*.sh` 工具） |
+| `native` | `mcr.dev.mop.cnpc:8443/library/kafka:4.3.2-native-uos` | 统信 UOS Server 20 1070a + GraalVM AOT 原生二进制（无 JVM，启动快、内存占用低） |
+
+tag 由 `Chart.appVersion`（当前 `4.3.2`）加变体后缀推导，所以 `image.tag` 默认留空 ——
+写死 tag 之后 `--set image.variant=native` 就不再影响 tag 了。要升级版本，
+改 `appVersion` 或直接 `--set image.tag=4.4.0-uos`。
+
+> 内网制品库一般要求先登录。平台通常把 harbor 凭证挂在命名空间的 default
+> ServiceAccount 上，chart 会自动继承；没有的话用 `image.pullSecrets` 显式指定。
 
 两个变体的启动入口与配置约定完全一致，chart 只靠 `image.variant` 切换：
 
@@ -60,11 +70,9 @@ helm install kafka ./charts/kafka -n middleware --create-namespace
 helm install kafka ./charts/kafka -n middleware --create-namespace \
   --set mode=separated
 
-# 3) 指定密码无关，但可以指定集群 ID / 存储 / 镜像仓库
+# 3) 指定集群 ID / 存储规格（镜像默认就是内网制品库，不用写）
 helm install kafka ./charts/kafka -n middleware --create-namespace \
   --set clusterId=5L6g3nShT-eMCtK--X86sw \
-  --set image.registry=mcr.dev.mop.cnpc:8443 \
-  --set image.repository=library/kafka \
   --set broker.persistence.storageClass=nfs-client \
   --set broker.persistence.size=200Gi
 ```
@@ -104,24 +112,27 @@ helm install kafka ./charts/kafka -n middleware --set mode=separated
 
 ```yaml
 image:
-  registry: ghcr.io              # 留空则直接用 repository
-  repository: blueapple168/kafka
-  variant: jvm                   # jvm | native
-  tag: ""                        # 留空 → <appVersion>-uos / <appVersion>-native-uos
-  digest: ""                     # 填了就忽略 tag，形如 sha256:...
+  registry: mcr.dev.mop.cnpc:8443   # 留空则直接用 repository
+  repository: library/kafka
+  variant: jvm                      # jvm | native
+  tag: ""                           # 留空 → <appVersion>-uos / <appVersion>-native-uos
+  digest: ""                        # 填了就忽略 tag，形如 sha256:...
 ```
 
-几个常见组合：
+默认拼出来就是 `mcr.dev.mop.cnpc:8443/library/kafka:4.3.2-uos`。几个常见组合：
 
 ```bash
-# 换成内网仓库（保持 UOS 镜像）
---set image.registry=mcr.dev.mop.cnpc:8443 --set image.repository=library/kafka
+# 换回公网镜像（内网没有制品库、或想直连上游时）
+--set image.registry=ghcr.io --set image.repository=blueapple168/kafka
 
 # 换成 native 变体（启动更快、内存占用更低，但没有 bin/*.sh 工具脚本）
 --set image.variant=native
 
-# 锁定到某个历史版本
---set image.tag=4.3.2-uos
+# 升级到新版本（默认 4.3.2，这里显式拉到 4.4.0）
+--set image.tag=4.4.0-uos
+
+# 只换仓库、镜像名不同（例如平台上按项目分库）
+--set image.registry=harbor.corp.local --set image.repository=middleware/kafka
 
 # 锁定到不可变 digest（tag 被覆盖推送也能保证拉到同一份镜像）
 --set image.digest=sha256:...
@@ -484,10 +495,10 @@ kafka-broker.middleware.svc.cluster.local:9092
 | --- | --- | --- |
 | `mode` | `combined` | 部署形态，`combined` / `separated`，**部署后不可原地切换** |
 | `clusterId` | `""` | KRaft 集群 ID，留空自动生成并写入 Secret，升级复用 |
-| `image.registry` | `ghcr.io` | 镜像仓库，留空则直接用 repository |
-| `image.repository` | `blueapple168/kafka` | 镜像名 |
+| `image.registry` | `mcr.dev.mop.cnpc:8443` | 镜像仓库，留空则直接用 repository |
+| `image.repository` | `library/kafka` | 镜像名 |
 | `image.variant` | `jvm` | `jvm` / `native` |
-| `image.tag` | `""` | 留空按 appVersion + variant 推导 |
+| `image.tag` | `""` | 留空按 appVersion + variant 推导，默认 `4.3.2-uos` |
 | `image.digest` | `""` | 填了就忽略 tag |
 | `kafka.brokerPort` | `9092` | 客户端端口 |
 | `kafka.controllerPort` | `9093` | 仲裁端口，仅集群内部 |

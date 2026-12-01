@@ -156,12 +156,12 @@
       "properties": {
         "registry": {
           "type": "string",
-          "description": "镜像仓库地址，留空表示直连 repository"
+          "description": "镜像仓库地址，默认 mcr.dev.mop.cnpc:8443；留空表示直连 repository"
         },
         "repository": {
           "type": "string",
           "minLength": 1,
-          "description": "镜像名，例如 blueapple168/kafka"
+          "description": "镜像名，例如 library/kafka"
         },
         "variant": {
           "type": "string",
@@ -170,7 +170,7 @@
         },
         "tag": {
           "type": "string",
-          "description": "镜像 tag；留空按 appVersion + variant 推导（4.4.0-uos / 4.4.0-native-uos）"
+          "description": "镜像 tag；留空按 appVersion + variant 推导（4.3.2-uos / 4.3.2-native-uos）"
         },
         "digest": {
           "type": "string",

@@ -135,10 +135,16 @@ helm install kafka ./charts/kafka -n middleware --create-namespace --set mode=se
 helm install kafka ./charts/kafka -n middleware --create-namespace \
   --set auth.protocol=SASL_SSL
 
-# 换成内网私有仓库里的同一份镜像
+# 默认镜像即内网制品库，离线环境无需任何额外参数：
+#   mcr.dev.mop.cnpc:8443/library/kafka:4.3.2-uos
+# 公网环境想换回上游镜像时再显式覆盖：
 helm install kafka ./charts/kafka -n middleware --create-namespace \
-  --set image.registry=mcr.dev.mop.cnpc:8443 --set image.repository=library/kafka
+  --set image.registry=ghcr.io --set image.repository=blueapple168/kafka
 ```
+
+默认镜像由 `image.registry` / `image.repository` / `Chart.appVersion` 三者拼出，`image.tag`
+留空即按 `<appVersion>-uos` 自动推导（native 变体为 `<appVersion>-native-uos`），
+所以升级 chart 版本时镜像 tag 会跟着走，不用改 values。
 
 `auth.protocol` 一个开关切四档：`PLAINTEXT`（无密码）/ `SASL_PLAINTEXT`（密码认证）/
 `SSL`（只加密）/ `SASL_SSL`（两者兼有）；SASL 支持 `PLAIN` 与 `SCRAM-SHA-256/512`。

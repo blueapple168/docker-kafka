@@ -54,21 +54,26 @@ clusterDomain: cluster.local
 # 换成内网私有仓库里任意一份「官方 apache/kafka 4.x 目录结构」的镜像即可。
 # ============================================================================
 image:
-  # -- 镜像仓库地址；留空则直接用 repository（例如本地导入、不带仓库前缀的镜像）
-  registry: ghcr.io
+  # -- 镜像仓库地址；留空则直接用 repository（例如本地导入、不带仓库前缀的镜像）。
+  #    默认指向 CNPC 内网制品库，离线环境开箱可用；公网环境请改成 ghcr.io
+  registry: mcr.dev.mop.cnpc:8443
   # -- 镜像名
-  repository: blueapple168/kafka
+  repository: library/kafka
   # -- 变体：jvm = Temurin JRE 版；native = GraalVM AOT 原生二进制版
   variant: jvm
   # -- 镜像 tag；留空则按 appVersion + variant 自动推导
-  #    jvm    -> <appVersion>-uos          例如 4.4.0-uos
-  #    native -> <appVersion>-native-uos   例如 4.4.0-native-uos
+  #    jvm    -> <appVersion>-uos          例如 4.3.2-uos
+  #    native -> <appVersion>-native-uos   例如 4.3.2-native-uos
+  #    之所以留空而不是写死 tag：写死之后 --set image.variant=native 就不生效了，
+  #    两个变体只能靠手改 tag 切换。默认镜像与 Chart.appVersion 保持一致。
   tag: ""
   # -- 镜像 digest（形如 sha256:...）；填了就忽略 tag，用于锁定不可变版本
   digest: ""
   # -- 拉取策略
   pullPolicy: IfNotPresent
-  # -- imagePullSecrets；留空则自动从 ServiceAccount 继承
+  # -- imagePullSecrets；留空则自动从 ServiceAccount 继承。
+  #    内网制品库 mcr.dev.mop.cnpc:8443 一般要求先登录，平台通常把凭证挂在
+  #    命名空间的 default ServiceAccount 上；没有的话在这里显式指定。
   pullSecrets: []
 
 # ============================================================================
