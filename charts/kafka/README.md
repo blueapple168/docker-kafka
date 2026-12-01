@@ -524,6 +524,7 @@ kafka-broker.middleware.svc.cluster.local:9092
 | `tls.clientAuth` | `none` | `none` / `requested` / `required` |
 | `tls.extraDnsNames` | `[]` | 额外 SAN，外部访问必填 |
 | `tls.initImage` | `""` | 初始化容器镜像，留空复用主镜像 |
+| `tls.initResources` | `50m/64Mi → 200m/256Mi` | TLS 初始化容器资源，四项齐全 |
 | `cleanup.enabled` | `true` | 卸载时自动回收 PVC 与 cluster-id Secret |
 
 ## 卸载清理
@@ -630,6 +631,20 @@ exec /etc/kafka/docker/run
 keystore 口令文件存在并把内容塞进 `ssl.keystore.password`，而 Kafka 对 PEM 类型
 明确禁止设置该属性。绕不过去，只能把 Helm 生成的 PEM 在 Pod 内转成 PKCS12。
 详见「认证与加密 → 为什么 auto 模式要多跑一个初始化容器」。
+
+**10. 每个容器都必须显式声明 requests 与 limits**
+
+chart 里一共三类容器：broker、controller、`secrets-init` 初始化容器，外加卸载清理的
+Hook Job —— **每一个**都同时给了 `requests` 与 `limits` 的 `cpu` / `memory` 四项，
+`_validate.tpl` 会在渲染阶段强制检查，缺任何一项直接失败（错误信息指明是哪个字段）。
+
+不写会怎样：命名空间若开了 ResourceQuota（要求 `limits.cpu` / `limits.memory` 必填），
+缺一项就让 Pod 创建被 API Server 拒绝，而 `helm install --wait` 只会卡到超时，
+报错信息里看不出是哪个容器的问题；另外没有 `requests` 的容器被算作 BestEffort，
+节点资源紧张时最先被驱逐 —— Kafka 是有状态服务，被驱逐要重放日志，代价很高。
+
+对应的 values 字段：`broker.resources` / `controller.resources` /
+`tls.initResources` / `cleanup.resources`。
 
 ## 已知限制
 

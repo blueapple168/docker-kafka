@@ -647,6 +647,8 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
       fi
 
       chmod 0440 "$dest"/* 2>/dev/null || true
+  resources:
+    {{- toYaml .Values.tls.initResources | nindent 4 }}
   securityContext:
     {{- toYaml .Values.containerSecurityContext | nindent 4 }}
   volumeMounts:

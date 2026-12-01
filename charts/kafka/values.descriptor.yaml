@@ -293,7 +293,14 @@ descriptors:
       - 'urn:alm:descriptor:label:en:TLS Secret Name'
       - 'urn:alm:descriptor:label:zh:TLS Secret 名称'
       - 'urn:alm:descriptor:description:en:Must contain keystore, truststore and their password files under the configured names'
-      - 'urn:alm:descriptor:description:zh:该 Secret 会被挂到 /etc/kafka/secrets，键名必须与 tls.keystoreFilename / tls.truststoreFilename 及两个口令文件字段一致'
+      - 'urn:alm:descriptor:description:zh:该 Secret 会被挂到 /etc/kafka/pem，再由初始化容器搬到 /etc/kafka/secrets，键名必须与 tls.keystoreFilename / tls.truststoreFilename 及两个口令文件字段一致'
+
+  - path: tls.initResources
+    displayName: 'TLS Init Container Resource Requirements'
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:securityConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:resourceRequirements'
+      - 'urn:alm:descriptor:description:zh:初始化容器的 requests/limits。它只复制几个文件、跑一次 openssl，几秒即退出，给很小的额度即可。本 chart 要求每个容器都显式声明 requests 与 limits（cpu + memory 四项），缺一项会直接渲染失败'
 
   # ------------------------------ 集群参数 ------------------------------
   - path: broker.replicaCount

@@ -88,6 +88,45 @@
   {{- fail (printf "\n[values 校验失败] 端口冲突：brokerPort=%d controllerPort=%d externalPort=%d，三者必须互不相同。\n" $bp $cp $ep) -}}
 {{- end -}}
 
+{{- /* ---------------------------------------------------------------------
+     容器资源声明
+     本 chart 要求每个容器都显式给出 requests 与 limits（cpu + memory 四项），
+     缺一项就在渲染阶段 fail。两个理由：
+       1) 命名空间开了 ResourceQuota（要求 limits.cpu / limits.memory 必填）时，
+          缺一项会让 Pod 创建被 API Server 拒绝，helm install --wait 直接卡到超时；
+       2) 没写 requests 的容器被算作 BestEffort，节点资源紧张时最先被驱逐 ——
+          Kafka 是有状态服务，被驱逐要重放日志，代价很高。
+
+     只校验「本次渲染真的会出现的容器」，避免报一堆用不上的字段：
+       broker      始终存在
+       controller  仅 separated
+       secrets-init 仅开 TLS
+       清理 Job     仅 cleanup.enabled
+--------------------------------------------------------------------- */ -}}
+{{- $resList := list (dict "who" "broker.resources" "res" .Values.broker.resources) -}}
+{{- if not (include "kafka.isCombined" .) -}}
+  {{- $resList = append $resList (dict "who" "controller.resources" "res" .Values.controller.resources) -}}
+{{- end -}}
+{{- if include "kafka.isTls" . -}}
+  {{- $resList = append $resList (dict "who" "tls.initResources" "res" .Values.tls.initResources) -}}
+{{- end -}}
+{{- if .Values.cleanup.enabled -}}
+  {{- $resList = append $resList (dict "who" "cleanup.resources" "res" .Values.cleanup.resources) -}}
+{{- end -}}
+{{- range $c := $resList -}}
+  {{- $r := default (dict) $c.res -}}
+  {{- $req := default (dict) $r.requests -}}
+  {{- $lim := default (dict) $r.limits -}}
+  {{- range $f := list "cpu" "memory" -}}
+    {{- if not (index $req $f) -}}
+      {{- fail (printf "\n[values 校验失败] %s.requests.%s 缺失。\n本 chart 要求每个容器都显式声明 requests 与 limits（cpu + memory 四项齐全）。\n没有 requests 的容器会被算作 BestEffort，节点资源紧张时最先被驱逐；\nKafka 是有状态服务，被驱逐要重放日志，代价很高。\n" $c.who $f) -}}
+    {{- end -}}
+    {{- if not (index $lim $f) -}}
+      {{- fail (printf "\n[values 校验失败] %s.limits.%s 缺失。\n本 chart 要求每个容器都显式声明 requests 与 limits（cpu + memory 四项齐全）。\n命名空间若开了 ResourceQuota（要求 limits.cpu / limits.memory 必填），\n缺这一项会让 Pod 创建被 API Server 拒绝，helm install --wait 会卡到超时。\n" $c.who $f) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+
 {{- /* 生成的名称长度（StatefulSet 名 + "-controller-headless" 后缀要能被 63 字符截断消化） */ -}}
 {{- $ctrlHeadless := include "kafka.controllerHeadlessName" . -}}
 {{- if gt (len $ctrlHeadless) 63 -}}

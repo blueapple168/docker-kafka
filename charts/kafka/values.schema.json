@@ -359,7 +359,8 @@
         "truststoreFilename": { "type": "string" },
         "truststoreCredentialsFile": { "type": "string" },
         "initImage": { "type": "string" },
-        "keystorePassword": { "type": "string" }
+        "keystorePassword": { "type": "string" },
+        "initResources": { "$ref": "#/definitions/resourceRequirements" }
       }
     },
 

@@ -256,7 +256,7 @@ tls:
   # -- 信任库密码文件
   truststoreCredentialsFile: kafka_truststore_creds
   # ==========================================================================
-  # auto 模式：初始化容器的镜像与密钥库口令
+  # auto 模式：初始化容器的镜像、密钥库口令与资源
   # ==========================================================================
   # -- 初始化容器镜像（完整镜像地址，含 tag）。留空 = 复用主镜像（需要镜像里带 openssl）。
   #    若你的镜像确实没有 openssl，可指向任意带 openssl 的小镜像，
@@ -264,6 +264,18 @@ tls:
   initImage: ""
   # -- PKCS12 密钥库口令。留空自动生成 32 位随机串，升级时复用
   keystorePassword: ""
+  # -- 初始化容器的 requests/limits。该容器只做两件事：复制几个文件、
+  #    用 openssl 转一次 PKCS12，几秒钟就退出，给很小的额度即可。
+  #    注意：本 chart 要求**每个容器都显式声明 requests 与 limits**
+  #    （cpu + memory 四项齐全），缺任何一项都会在渲染阶段直接失败 ——
+  #    命名空间若开了 ResourceQuota（要求 limits 必填），漏一个就会 Pod 创建被拒。
+  initResources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 256Mi
 
 # ============================================================================
 # controller 角色
