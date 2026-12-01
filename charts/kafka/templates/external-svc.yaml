@@ -1,0 +1,45 @@
+{{- /*
+  外部访问：每个 broker Pod 一个 Service
+
+  为什么不能只用一个 Service 暴露 3 个 broker：
+  Kafka 客户端 bootstrap 之后，拿到的是每个 broker 自己的 advertised 地址，
+  然后直连那个地址。如果 3 个 broker 挂在一个 Service 后面，客户端会被负载
+  均衡到「不是它想连的那个 broker」，表现为反复重连、元数据刷新失败。
+
+  因此这里按 Pod 序号逐个渲染，用 statefulset.kubernetes.io/pod-name 精确选中
+  单个 Pod（这是 StatefulSet 自动打在 Pod 上的标签，无需自己维护）。
+*/ -}}
+{{- if .Values.broker.external.enabled }}
+{{- $fullname := include "kafka.fullname" . -}}
+{{- $sts := include "kafka.brokerStsName" . -}}
+{{- $ns := .Release.Namespace -}}
+{{- $nodePorts := .Values.broker.external.nodePorts -}}
+{{- range $i := until (int .Values.broker.replicaCount) }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ printf "%s-broker-external-%d" $fullname $i | trunc 63 | trimSuffix "-" }}
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "kafka.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: broker-external
+  {{- with $.Values.broker.external.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ $.Values.broker.external.type }}
+  ports:
+    - name: external
+      port: {{ $.Values.kafka.externalPort }}
+      targetPort: external
+      protocol: TCP
+      {{- if and $nodePorts (gt (len $nodePorts) $i) }}
+      nodePort: {{ index $nodePorts $i }}
+      {{- end }}
+  selector:
+    {{- include "kafka.selectorLabels" $ | nindent 4 }}
+    statefulset.kubernetes.io/pod-name: {{ printf "%s-%d" $sts $i }}
+{{- end }}
+{{- end }}

@@ -1,0 +1,419 @@
+# ============================================================================
+# Apache Kafka Helm Chart —— 运行于国产信创基础镜像
+#
+# 镜像（两个变体，均在官方 apache/kafka 4.x 的 docker 目录结构上重新打包）：
+#   ghcr.io/blueapple168/kafka:<ver>-uos          JVM 版（Temurin JRE 25 + UOS Server 20 1070a）
+#   ghcr.io/blueapple168/kafka:<ver>-native-uos   native 版（GraalVM AOT 原生二进制 + UOS Server 20）
+#
+# 两个变体的启动入口、环境变量约定完全一致：
+#   CMD /etc/kafka/docker/run  →  读 KAFKA_* 环境变量生成 server.properties
+#                              →  kafka.docker.KafkaDockerWrapper setup 格式化存储
+#                              →  kafka-server-start.sh / kafka.Kafka 启动
+# 所以 chart 只靠 image.variant 切换即可，模板不用改。
+#
+# 与 Bitnami kafka chart 的差异：
+#   - 不依赖 bitnami/common 子 chart，模板全部自带
+#   - 不渲染 server.properties：官方镜像用 KAFKA_* 环境变量生成配置，chart 只做映射
+#   - 不内置 ZooKeeper：只支持 KRaft（Kafka 4.x 已彻底移除 ZooKeeper）
+# ============================================================================
+
+# ============================================================================
+# 部署形态
+#
+#   combined  —— broker 与 controller 合设：N 个 Pod 同时承担两种角色。
+#                资源占用小，适合测试 / 中小规模；Pod 数建议为奇数且 >= 3。
+#   separated —— broker 与 controller 分离：controller 独立 3 副本形成仲裁组，
+#                broker 可单独扩缩容，生产环境推荐。
+#
+# 该字段决定 KRaft 的 process.roles 与 node.id 分配，**部署后不可原地切换**：
+# 已有 PVC 里的 meta.properties 记着旧的角色与 node.id，改了两边对不上，
+# Kafka 会拒绝启动（见 README「部署形态切换」）。
+# ============================================================================
+# -- 部署形态：combined / separated
+mode: combined
+
+# ============================================================================
+# KRaft 集群标识
+# ============================================================================
+# -- 集群 ID（22 位 base64url 字符串，等价于 kafka-storage.sh random-uuid 的输出）。
+#    留空则自动生成并写入 Secret <fullname>-cluster-id，helm upgrade 复用同一个值。
+#    所有节点必须一致；存储格式化之后不能再改，改了会报 cluster ID mismatch。
+clusterId: ""
+
+# -- 覆盖 chart 名
+nameOverride: ""
+# -- 覆盖完整名（默认 <release>-<chart>）
+fullnameOverride: ""
+# -- 集群 DNS 后缀，用于拼 Pod 的 FQDN 写进 advertised.listeners 与 controller.quorum.voters
+clusterDomain: cluster.local
+
+# ============================================================================
+# 镜像
+#
+# 镜像做成完全可替换：registry / repository / tag / digest 都能覆盖，
+# 换成内网私有仓库里任意一份「官方 apache/kafka 4.x 目录结构」的镜像即可。
+# ============================================================================
+image:
+  # -- 镜像仓库地址；留空则直接用 repository（例如本地导入、不带仓库前缀的镜像）
+  registry: ghcr.io
+  # -- 镜像名
+  repository: blueapple168/kafka
+  # -- 变体：jvm = Temurin JRE 版；native = GraalVM AOT 原生二进制版
+  variant: jvm
+  # -- 镜像 tag；留空则按 appVersion + variant 自动推导
+  #    jvm    -> <appVersion>-uos          例如 4.4.0-uos
+  #    native -> <appVersion>-native-uos   例如 4.4.0-native-uos
+  tag: ""
+  # -- 镜像 digest（形如 sha256:...）；填了就忽略 tag，用于锁定不可变版本
+  digest: ""
+  # -- 拉取策略
+  pullPolicy: IfNotPresent
+  # -- imagePullSecrets；留空则自动从 ServiceAccount 继承
+  pullSecrets: []
+
+# ============================================================================
+# Kafka 通用参数（两种部署形态共用）
+# ============================================================================
+kafka:
+  # -- broker 对客户端暴露的端口
+  brokerPort: 9092
+  # -- controller 仲裁端口（仅集群内部使用，不要对外暴露）
+  controllerPort: 9093
+  # -- 外部访问端口（broker.external.enabled=true 时生效）
+  externalPort: 9094
+  # -- 数据目录（既是 PVC 挂载点，也是 log.dirs）
+  logDirs: /var/lib/kafka/data
+  # -- 内部监听器名称，broker 之间互相通信用的那个
+  interBrokerListenerName: PLAINTEXT
+  # -- 监听器名与安全协议映射
+  listenerSecurityProtocolMap: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT"
+  # -- 追加 / 覆盖 server.properties 里的任意配置。键写 Kafka 原始配置名（含点号），
+  #    chart 会转成 KAFKA_<大写_下划线> 环境变量，例如：
+  #      config:
+  #        log.retention.hours: "72"
+  #        compression.type: lz4
+  #        auto.create.topics.enable: "false"
+  #    下面这些键 chart 已按 broker 副本数自动给出合理默认值，在此填写即可覆盖：
+  #      num.partitions / default.replication.factor / min.insync.replicas /
+  #      offsets.topic.replication.factor /
+  #      transaction.state.log.replication.factor / transaction.state.log.min.isr /
+  #      share.coordinator.state.topic.replication.factor / share.coordinator.state.topic.min.isr
+  config: {}
+  # -- 追加到容器的原始环境变量，元素为 {name, value} 或 valueFrom。
+  #    常用：KAFKA_HEAP_OPTS、KAFKA_OPTS、KAFKA_LOG4J_OPTS、KAFKA_JMX_PORT
+  extraEnv: []
+
+# ============================================================================
+# controller 角色
+#
+# 仅 mode=separated 时生效；combined 模式下 controller 由 broker 的 Pod 兼任，
+# 本段除 nodeIdBase 之外全部忽略。
+# ============================================================================
+controller:
+  # -- controller 副本数。KRaft 静态仲裁组建议 3（奇数，容忍 1 个故障）。
+  #    改成偶数不会更可靠，只会更容易出现脑裂式僵持。
+  replicaCount: 3
+  # -- node.id 起始值，第 i 个 Pod 的 node.id = nodeIdBase + i
+  nodeIdBase: 0
+  # -- JVM 堆参数（native 变体没有 JVM，该值被忽略）
+  heapOpts: "-Xmx1g -Xms1g"
+  persistence:
+    # -- 是否使用 PVC；false 时用 emptyDir（仅测试）
+    enabled: true
+    # -- 单节点容量（controller 只存元数据日志，不需要很大）
+    size: 10Gi
+    # -- StorageClass。留空 = 自动探测；填 "-" = 显式 storageClassName: ""；也可直接填名称
+    storageClass: ""
+    # -- StorageClass 自动探测（仅 storageClass 留空时生效）
+    autoDetect:
+      enabled: true
+      prefer:
+        - nfs
+        - local-path
+        - csi
+        - nfs-client
+    # -- 访问模式
+    accessModes:
+      - ReadWriteOnce
+  # -- controller 资源
+  resources:
+    requests:
+      cpu: 200m
+      memory: 1Gi
+    limits:
+      cpu: "1"
+      memory: 2Gi
+
+# ============================================================================
+# broker 角色
+#
+# combined 模式下本段的 replicaCount / nodeIdBase / persistence / resources
+# 就是整个集群的配置（controller 与 broker 同 Pod）。
+# ============================================================================
+broker:
+  # -- broker 副本数（combined 模式下等于集群 Pod 总数）
+  replicaCount: 3
+  # -- node.id 起始值，第 i 个 Pod 的 node.id = nodeIdBase + i。
+  #    separated 模式下必须与 controller.nodeIdBase 错开，默认 100 起。
+  nodeIdBase: 100
+  # -- JVM 堆参数（native 变体没有 JVM，该值被忽略）
+  heapOpts: "-Xmx2g -Xms2g"
+  persistence:
+    # -- 是否使用 PVC；false 时用 emptyDir（仅测试）
+    enabled: true
+    # -- 单节点容量
+    size: 50Gi
+    # -- StorageClass。留空 = 自动探测；填 "-" = 显式 storageClassName: ""；也可直接填名称
+    storageClass: ""
+    # -- StorageClass 自动探测（仅 storageClass 留空时生效）
+    autoDetect:
+      enabled: true
+      prefer:
+        - nfs
+        - local-path
+        - csi
+        - nfs-client
+    # -- 访问模式
+    accessModes:
+      - ReadWriteOnce
+  # -- broker 资源
+  resources:
+    requests:
+      cpu: "1"
+      memory: 4Gi
+    limits:
+      cpu: "4"
+      memory: 8Gi
+  # ==========================================================================
+  # broker 的集群内 Service
+  #
+  # 这是一个普通 ClusterIP Service，只用来「引导」：客户端连上任意一个 Pod
+  # 拿到元数据后，会按 advertised.listeners 里的 Pod DNS 直连具体 broker。
+  # 所以它不需要会话保持，也不需要感知分区归属。
+  # ==========================================================================
+  service:
+    # -- 是否创建引导 Service
+    enabled: true
+    # -- 类型：ClusterIP / NodePort / LoadBalancer（外部访问建议用下面的 external 段，
+    #    而不是把引导 Service 改成 NodePort —— 那样客户端拿到的仍是集群内 Pod DNS）
+    type: ClusterIP
+    # -- Service 端口
+    port: 9092
+    # -- 注解
+    annotations: {}
+  # ==========================================================================
+  # broker 的外部访问（集群外客户端）
+  #
+  # 开启后：
+  #   1) broker 增加一个 EXTERNAL 监听器（端口 kafka.externalPort）
+  #   2) 每个 Pod 单独渲染一个 Service（NodePort / LoadBalancer），
+  #      用 statefulset.kubernetes.io/pod-name 精确选中该 Pod
+  #   3) advertised.listeners 里追加 EXTERNAL://<hostPattern 展开后>:<advertisedPort>
+  #
+  # 为什么必须「一个 Pod 一个 Service」：Kafka 客户端拿到的是每个 broker 自己的
+  # advertised 地址，把 3 个 broker 挂在一个 Service 后面会被负载均衡到错误节点。
+  # ==========================================================================
+  external:
+    # -- 是否开启外部访问
+    enabled: false
+    # -- 每个 Pod 的 Service 类型：NodePort / LoadBalancer
+    type: NodePort
+    # -- 外部地址模板，必须能被外部客户端解析。{ordinal} 会被替换成 Pod 序号，例如：
+    #      kafka-{ordinal}.corp.example.com
+    #      kafka-{ordinal}.apps.lb.internal
+    #    开启 external 时该项必填，留空会直接渲染失败并给出提示。
+    hostPattern: ""
+    # -- 客户端实际连接用的端口。NodePort 场景填你分配的 nodePort；
+    #    LoadBalancer 场景一般与 kafka.externalPort 相同。留空则取 kafka.externalPort
+    advertisedPort: ""
+    # -- 每个 Pod 的 Service 注解（例如内部 LB 的参数）
+    annotations: {}
+    # -- 显式指定每个 Pod 的 nodePort，顺序与 Pod 序号一致；不填则由集群自动分配。
+    #    注意：自动分配时你无法提前知道端口，advertisedPort 必须手工填成分配到的值，
+    #    否则客户端拿到的地址是错的 —— 生产环境建议显式指定。
+    nodePorts: []
+
+# ============================================================================
+# 安全上下文
+#
+# 镜像里的运行用户是 appuser（优先 UID/GID 1000，被占用时回退为系统自动分配）。
+# 三个值必须一致，否则 PVC 写不进去（fsGroup 负责把 PVC 的属组改成该 GID）。
+# 若你的镜像 appuser 不是 1000，请在这里同步修改。
+# ============================================================================
+podSecurityContext:
+  # -- 运行用户 UID
+  runAsUser: 1000
+  # -- 运行用户组 GID
+  runAsGroup: 1000
+  # -- 文件系统组 GID（kubelet 用它 chown PVC）
+  fsGroup: 1000
+  # -- 只在属组不匹配时才 chown，避免大 PVC 每次启动都递归改权限
+  fsGroupChangePolicy: OnRootMismatch
+  # -- 禁止以 root 运行
+  runAsNonRoot: true
+
+containerSecurityContext:
+  # -- 禁止提权
+  allowPrivilegeEscalation: false
+  # -- 丢弃全部 capability
+  capabilities:
+    drop:
+      - ALL
+  # 注意：这里刻意不设 readOnlyRootFilesystem: true。
+  # 官方镜像启动时会把配置写进 /opt/kafka/config/server.properties，
+  # 根文件系统只读会导致 setup 阶段直接失败。
+
+# ============================================================================
+# 探针
+#
+# 统一用 tcpSocket 而不是 exec 探测，原因：
+#   - native 变体里没有 bin/kafka-broker-api-versions.sh（只有 kafka.Kafka 一个二进制），
+#     exec 探测在 native 镜像上必然失败；
+#   - tcpSocket 对两个变体行为一致。
+# 代价是只能反映「端口已开始服务」，不能反映「controller 仲裁组是否健康」。
+# 需要更严格的存活判定时，可自行用 kafka.config 配合外部监控。
+# ============================================================================
+livenessProbe:
+  # -- 是否启用存活探针
+  enabled: true
+  # -- 首次探测延迟（秒）
+  initialDelaySeconds: 60
+  # -- 超时（秒）
+  timeoutSeconds: 10
+  # -- 间隔（秒）
+  periodSeconds: 30
+  # -- 失败阈值
+  failureThreshold: 6
+
+readinessProbe:
+  # -- 是否启用就绪探针
+  enabled: true
+  # -- 首次探测延迟（秒）
+  initialDelaySeconds: 15
+  # -- 超时（秒）
+  timeoutSeconds: 5
+  # -- 间隔（秒）
+  periodSeconds: 10
+  # -- 失败阈值
+  failureThreshold: 12
+
+startupProbe:
+  # -- 是否启用启动探针（启动期间屏蔽存活探针，避免首次格式化存储慢导致反复重启）
+  enabled: true
+  # -- 超时（秒）
+  timeoutSeconds: 5
+  # -- 间隔（秒）
+  periodSeconds: 10
+  # -- 失败阈值：10 × 60 = 600 秒内必须起来
+  failureThreshold: 60
+
+# ============================================================================
+# 调度与反亲和
+# ============================================================================
+podAntiAffinity:
+  # -- 是否启用 Pod 反亲和（尽量把副本分散到不同宿主机）
+  enabled: true
+  # -- soft = 尽量分散（推荐）；hard = 强制分散，节点数不足时会 Pending
+  type: soft
+
+# -- 节点选择
+nodeSelector: {}
+# -- 容忍
+tolerations: []
+# -- 额外亲和规则（与上面的 podAntiAffinity 同时生效）
+affinity: {}
+# -- 拓扑分布约束（比反亲和更灵活，需要 k8s >= 1.19）
+topologySpreadConstraints: []
+
+# -- Pod 注解
+podAnnotations: {}
+# -- Pod 标签
+podLabels: {}
+
+# ============================================================================
+# 额外挂载
+#
+# 本 chart 不内置 SASL / TLS 的表单化配置：一旦要开加密，就得把 keystore、
+# truststore、jaas 配置挂进容器（镜像约定目录 /etc/kafka/secrets），
+# 再通过 kafka.extraEnv 打开对应监听器。这里给出挂载点，其余交给使用者：
+#   extraVolumes:
+#     - name: kafka-secrets
+#       secret:
+#         secretName: kafka-tls
+#   extraVolumeMounts:
+#     - name: kafka-secrets
+#       mountPath: /etc/kafka/secrets
+#       readOnly: true
+# ============================================================================
+# -- 追加到 Pod 的 volumes
+extraVolumes: []
+# -- 追加到 kafka 容器的 volumeMounts
+extraVolumeMounts: []
+
+# -- 优雅终止时间（秒）。Kafka 收到 SIGTERM 会先做受控关闭（flush + 注销），
+#    给 60 秒比较稳妥；磁盘慢的环境可加大。
+terminationGracePeriodSeconds: 60
+
+updateStrategy:
+  # -- RollingUpdate / OnDelete
+  type: RollingUpdate
+
+# -- Pod 管理策略。
+#    Parallel 是 KRaft 的必需项：3 节点仲裁组在只有 1 个 Pod 起来时选不出 leader，
+#    OrderedReady 会让 0 号 Pod 永远等不到 Ready，集群永远建不起来。
+#    代价是滚动更新时全部 Pod 会同时重建 —— 生产环境做版本升级请先把
+#    updateStrategy.type 改成 OnDelete，逐个删 Pod 观察。
+podManagementPolicy: Parallel
+
+serviceAccount:
+  # -- 是否创建独立 ServiceAccount。关闭则用命名空间 default SA，
+  #    可以直接继承其上已挂的镜像拉取凭证。
+  create: false
+  # -- 名称（留空自动生成）
+  name: ""
+  # -- 注解
+  annotations: {}
+
+podDisruptionBudget:
+  # -- 是否创建 PDB（节点维护驱逐时保护可用性）
+  enabled: false
+  # -- 最大不可用副本数。Kafka 是有状态服务，驱逐期间建议一次只动一个 Pod。
+  maxUnavailable: 1
+
+networkPolicy:
+  # -- 是否创建 NetworkPolicy
+  enabled: false
+  # -- 是否允许集群外 / 其它命名空间的客户端访问 broker 端口。
+  #    true  = broker 端口对所有来源开放（controller 端口仍然只对本 release 开放）
+  #    false = 只允许本 release 的 Pod 与本命名空间的 Pod 访问
+  allowExternalClients: true
+
+# ============================================================================
+# 卸载清理
+#
+# helm uninstall 只会删掉它自己渲染出来的对象；StatefulSet 的
+# volumeClaimTemplates 生成的 PVC 不归 helm 管，会永久残留（占着存储、下次
+# 同名重装还会复用脏数据，而且旧 meta.properties 里的 cluster id 与 node.id
+# 未必对得上，直接起不来）。这里挂一个 post-delete Hook Job，卸载后自动清理：
+#   - 两个 StatefulSet（combined 模式只有一个）的全部 PVC
+#   - cluster-id Secret（它带 helm.sh/resource-policy: keep，不会被自动删除）
+#   - Hook 自身的 ServiceAccount / Role / RoleBinding
+# ============================================================================
+cleanup:
+  # -- 是否启用卸载自动清理（关闭后需手工删 PVC 与 cluster-id Secret）
+  enabled: true
+  # -- 等 Pod 退出的最长时间（秒）；Pod 没退干净时删 PVC 会卡在 Terminating
+  waitTimeoutSeconds: 120
+  # -- Hook Job 失败重试次数
+  backoffLimit: 2
+  # -- Hook Job 完成后保留时长（秒），便于排障；0 = 立即删除
+  ttlSecondsAfterFinished: 120
+  # -- Hook Job 的资源声明。命名空间若开了 ResourceQuota（要求 limits.cpu 等必填），
+  #    这里留空会导致 Job 被 quota 拒绝、helm uninstall --wait 直接卡死，所以必须给值
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 256Mi

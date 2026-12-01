@@ -1,0 +1,38 @@
+{{- if .Values.podDisruptionBudget.enabled }}
+{{- /*
+  Kafka 是有状态服务：一个 Pod 被驱逐，它承载的分区副本就少一个。
+  maxUnavailable 默认 1，保证节点维护时一次只动一个 Pod，
+  配合 default.replication.factor=3 才能做到「驱逐期间不丢数据、不中断写入」。
+*/}}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "kafka.brokerStsName" . }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "kafka.labels" . | nindent 4 }}
+    app.kubernetes.io/component: broker
+spec:
+  maxUnavailable: {{ .Values.podDisruptionBudget.maxUnavailable }}
+  selector:
+    matchLabels:
+      {{- include "kafka.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: broker
+{{- if not (include "kafka.isCombined" .) }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "kafka.controllerStsName" . }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "kafka.labels" . | nindent 4 }}
+    app.kubernetes.io/component: controller
+spec:
+  maxUnavailable: {{ .Values.podDisruptionBudget.maxUnavailable }}
+  selector:
+    matchLabels:
+      {{- include "kafka.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: controller
+{{- end }}
+{{- end }}

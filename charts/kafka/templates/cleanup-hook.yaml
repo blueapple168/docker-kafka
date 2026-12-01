@@ -1,0 +1,283 @@
+{{- if .Values.cleanup.enabled }}
+{{- $fullname := include "kafka.fullname" . -}}
+{{- $ns := .Release.Namespace -}}
+{{- $sa := printf "%s-cleanup" $fullname | trunc 63 | trimSuffix "-" -}}
+{{- $brokerSts := include "kafka.brokerStsName" . -}}
+{{- $brokerNodes := int .Values.broker.replicaCount -}}
+{{- $ctrlSts := "" -}}
+{{- $ctrlNodes := 0 -}}
+{{- if not (include "kafka.isCombined" .) -}}
+{{- $ctrlSts = include "kafka.controllerStsName" . -}}
+{{- $ctrlNodes = int .Values.controller.replicaCount -}}
+{{- end -}}
+{{- $secretName := include "kafka.clusterIdSecretName" . -}}
+{{/*
+  卸载清理 Hook
+  ------------
+  helm uninstall 不会删除 StatefulSet volumeClaimTemplates 生成的 PVC，
+  也不会删除带 helm.sh/resource-policy: keep 的 cluster-id Secret。
+  这里用 post-delete Hook 做完整回收（combined / separated 两种形态逻辑相同）：
+
+    ServiceAccount / Role / RoleBinding (weight 0) → Job (weight 0)
+
+  四个对象都带 hook-succeeded 删除策略：Helm 会在 Hook 全部执行完（Job 跑到
+  终态）之后统一删除它们，所以既能保证 Job 运行期间权限在位，又能做到零残留。
+*/}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $sa }}
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "kafka.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": post-delete
+    "helm.sh/hook-weight": "0"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $sa }}
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "kafka.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": post-delete
+    "helm.sh/hook-weight": "0"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+rules:
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get", "list", "delete", "deletecollection"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["secrets", "services", "configmaps"]
+    verbs: ["get", "list", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $sa }}
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "kafka.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": post-delete
+    "helm.sh/hook-weight": "0"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $sa }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $sa }}
+    namespace: {{ $ns | quote }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $sa }}
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "kafka.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": post-delete
+    "helm.sh/hook-weight": "0"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: {{ .Values.cleanup.backoffLimit }}
+  {{- if gt (int .Values.cleanup.ttlSecondsAfterFinished) 0 }}
+  ttlSecondsAfterFinished: {{ .Values.cleanup.ttlSecondsAfterFinished }}
+  {{- end }}
+  template:
+    metadata:
+      labels:
+        {{- include "kafka.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: cleanup
+    spec:
+      restartPolicy: Never
+      # 关键：必须显式指定专用 SA。漏了这一行会跑在 default SA 上，
+      # 所有删除请求都是 403，脚本还会"成功"退出。
+      serviceAccountName: {{ $sa }}
+      automountServiceAccountToken: true
+      {{- with include "kafka.pullSecrets" . }}
+      imagePullSecrets:
+        {{- . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: cleanup
+          image: {{ include "kafka.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: POD_NS
+              value: {{ $ns | quote }}
+            - name: SA_NAME
+              value: {{ $sa | quote }}
+            - name: BROKER_STS
+              value: {{ $brokerSts | quote }}
+            - name: BROKER_NODES
+              value: {{ $brokerNodes | quote }}
+            - name: CTRL_STS
+              value: {{ $ctrlSts | quote }}
+            - name: CTRL_NODES
+              value: {{ $ctrlNodes | quote }}
+            - name: SECRET_NAME
+              value: {{ $secretName | quote }}
+            - name: SEL
+              value: "app.kubernetes.io/name={{ include "kafka.name" . }},app.kubernetes.io/instance={{ .Release.Name }}"
+            - name: WAIT_TIMEOUT
+              value: {{ .Values.cleanup.waitTimeoutSeconds | quote }}
+          command: ["/bin/bash", "-c"]
+          resources:
+            {{- toYaml .Values.cleanup.resources | nindent 12 }}
+          {{- /*
+            下面 args 里刻意不写注释：它会被原样渲染进 Job 的 pod spec，
+            kubectl describe / 平台 UI 里很吵。三个关键点记在这里：
+            1. 必须显式指定专用 SA（上面已设），漏了删除请求全 403 且脚本"成功"退出；
+            2. RBAC 生效有传播延迟，Job 启动瞬间 RoleBinding 可能还没进 authorizer
+               缓存，所以先探测能 list pods 再动手；
+            3. PVC 名是 volumeClaimTemplates 生成的 data-<sts>-<序号>，
+               不能靠 helm 回收，只能按名字逐个删（同时按标签兜底）。
+          */}}
+          args:
+            - |
+              set -uo pipefail
+
+              SA_DIR=/var/run/secrets/kubernetes.io/serviceaccount
+              CA="$SA_DIR/ca.crt"
+              TOKEN="$(cat "$SA_DIR/token")"
+              API="https://${KUBERNETES_SERVICE_HOST}:${KUBERNETES_SERVICE_PORT}"
+              BASE="/api/v1/namespaces/${POD_NS}"
+
+              say() { echo "$(date -Is) $*"; }
+
+              req() {
+                curl -sS --max-time 20 --cacert "$CA" -H "Authorization: Bearer $TOKEN" \
+                     -o /tmp/resp.json -w '%{http_code}' "$@"
+              }
+              body() { head -c 300 /tmp/resp.json 2>/dev/null | tr -d '\n'; }
+
+              wait_rbac() {
+                local n=0 c
+                while [ "$n" -lt 30 ]; do
+                  c=$(req "$API$BASE/pods?limit=1")
+                  if [ "$c" = "200" ]; then
+                    say "  RBAC 已生效（第 $((n + 1)) 次探测）"
+                    return 0
+                  fi
+                  say "  RBAC 未就绪（HTTP ${c}），2s 后重试"
+                  n=$((n + 1))
+                  sleep 2
+                done
+                say "  ! 等待 RBAC 超时，仍继续尝试删除"
+                return 1
+              }
+
+              del() {
+                local path="$1" label="$2" attempt=1 c
+                while [ "$attempt" -le 5 ]; do
+                  c=$(req -X DELETE "$path")
+                  case "$c" in
+                    200|202) say "  ${label} -> 已删除"; return 0 ;;
+                    404)     say "  ${label} -> 不存在（跳过）"; return 0 ;;
+                  esac
+                  say "  ${label} -> HTTP ${c}（第 ${attempt} 次）：$(body)"
+                  attempt=$((attempt + 1))
+                  sleep 3
+                done
+                say "  ! ${label} 删除失败"
+                return 1
+              }
+
+              wait_pods_gone() {
+                local sts="$1" nodes="$2" deadline alive i c
+                deadline=$(( $(date +%s) + WAIT_TIMEOUT ))
+                while :; do
+                  alive=0
+                  i=0
+                  while [ "$i" -lt "$nodes" ]; do
+                    c=$(req "$API$BASE/pods/${sts}-${i}")
+                    [ "$c" = "200" ] && alive=$((alive + 1))
+                    i=$((i + 1))
+                  done
+                  [ "$alive" -eq 0 ] && return 0
+                  if [ "$(date +%s)" -ge "$deadline" ]; then
+                    say "  ! ${sts} 仍有 ${alive} 个 pod 未退出，继续执行（PVC 可能进入 Terminating）"
+                    return 1
+                  fi
+                  sleep 3
+                done
+              }
+
+              clean_sts() {
+                local sts="$1" nodes="$2" i pvc left round denied c
+                [ -z "$sts" ] && return 0
+                say "---- ${sts}（${nodes} 个 Pod）"
+
+                say "  等待 pod 退出（最多 ${WAIT_TIMEOUT}s）"
+                wait_pods_gone "$sts" "$nodes"
+
+                say "  删除 PVC"
+                i=0
+                while [ "$i" -lt "$nodes" ]; do
+                  pvc="data-${sts}-${i}"
+                  del "$API$BASE/persistentvolumeclaims/${pvc}" "${pvc}"
+                  i=$((i + 1))
+                done
+
+                say "  复核 PVC"
+                round=0
+                while [ "$round" -lt 30 ]; do
+                  left=0
+                  denied=0
+                  i=0
+                  while [ "$i" -lt "$nodes" ]; do
+                    c=$(req "$API$BASE/persistentvolumeclaims/data-${sts}-${i}")
+                    case "$c" in
+                      200) left=$((left + 1)) ;;
+                      403) denied=$((denied + 1)) ;;
+                    esac
+                    i=$((i + 1))
+                  done
+                  if [ "$denied" -gt 0 ]; then
+                    say "  ! 复核被拒绝（HTTP 403），ServiceAccount 权限未生效"
+                    return 1
+                  fi
+                  if [ "$left" -eq 0 ]; then say "  全部 PVC 已释放"; return 0; fi
+                  round=$((round + 1))
+                  if [ "$round" -ge 30 ]; then
+                    say "  ! 仍有 ${left} 个 PVC 未释放（可能处于 Terminating，检查是否有 pod 仍挂载）"
+                    return 1
+                  fi
+                  sleep 3
+                done
+              }
+
+              FAILED=0
+              say "== 开始清理 release=${BROKER_STS} namespace=${POD_NS}"
+
+              say "[0/4] 等待 API 权限就绪"
+              wait_rbac
+
+              say "[1/4] 按标签兜底删除 PVC"
+              del "$API$BASE/persistentvolumeclaims?labelSelector=${SEL}" "PVC(按标签)"
+
+              say "[2/4] 逐个 StatefulSet 清理"
+              clean_sts "$BROKER_STS" "$BROKER_NODES" || FAILED=1
+              clean_sts "$CTRL_STS" "$CTRL_NODES" || FAILED=1
+
+              say "[3/4] 删除 cluster-id Secret ${SECRET_NAME}"
+              del "$API$BASE/secrets/${SECRET_NAME}" "secret/${SECRET_NAME}"
+
+              say "[4/4] 完成"
+              if [ "$FAILED" -eq 0 ]; then
+                say "== 清理完成（PVC / cluster-id Secret 均已回收）"
+              else
+                say "== 清理未完全成功，请人工核查"
+              fi
+              exit "$FAILED"
+{{- end }}

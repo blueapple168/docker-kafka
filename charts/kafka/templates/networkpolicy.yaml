@@ -1,0 +1,75 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- /*
+  只做 Ingress 管控。Egress 不限制：Kafka 集群内部要互访、要写外部存储、
+  要发 JMX / 指标，逐个列白名单收益低、维护成本高。
+
+  broker 端口（9092）：
+    allowExternalClients=true  → 对所有来源开放（客户端可能在别的命名空间甚至集群外）
+    allowExternalClients=false → 只放行本 release 的 Pod 与本命名空间的 Pod
+
+  controller 端口（9093）：
+    永远只放行本 release 的 Pod。controller 端口对外暴露没有任何业务意义，
+    只会让仲裁组多一个被攻击面。
+*/}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "kafka.brokerStsName" . }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "kafka.labels" . | nindent 4 }}
+    app.kubernetes.io/component: broker
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "kafka.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: broker
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - port: {{ int .Values.kafka.brokerPort }}
+          protocol: TCP
+      {{- if not .Values.networkPolicy.allowExternalClients }}
+      from:
+        - podSelector:
+            matchLabels:
+              {{- include "kafka.selectorLabels" . | nindent 14 }}
+        - podSelector: {}
+      {{- end }}
+    {{- if include "kafka.isCombined" . }}
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "kafka.selectorLabels" . | nindent 14 }}
+      ports:
+        - port: {{ int .Values.kafka.controllerPort }}
+          protocol: TCP
+    {{- end }}
+{{- if not (include "kafka.isCombined" .) }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "kafka.controllerStsName" . }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "kafka.labels" . | nindent 4 }}
+    app.kubernetes.io/component: controller
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "kafka.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: controller
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "kafka.selectorLabels" . | nindent 14 }}
+      ports:
+        - port: {{ int .Values.kafka.controllerPort }}
+          protocol: TCP
+{{- end }}
+{{- end }}

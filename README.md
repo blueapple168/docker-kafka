@@ -118,6 +118,27 @@ docker exec -it kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhos
   --create --topic demo --partitions 1 --replication-factor 1
 ```
 
+### 3.4 Kubernetes（Helm）
+
+仓库内提供 Helm chart（[charts/kafka](charts/kafka)），支持 `combined` / `separated`
+两种 KRaft 部署形态、镜像可整体替换、StorageClass 自动探测与卸载自动清理：
+
+```bash
+# 合设模式（默认，3 个 Pod）
+helm install kafka ./charts/kafka -n middleware --create-namespace
+
+# 分离模式（3 controller + 3 broker，生产推荐）
+helm install kafka ./charts/kafka -n middleware --create-namespace --set mode=separated
+
+# 换成内网私有仓库里的同一份镜像
+helm install kafka ./charts/kafka -n middleware --create-namespace \
+  --set image.registry=mcr.dev.mop.cnpc:8443 --set image.repository=library/kafka
+```
+
+chart 只依赖镜像的 `KAFKA_*` 环境变量与 `CLUSTER_ID` 约定，因此 jvm / native 两个变体
+可以随时切换（`--set image.variant=native`）。完整参数与设计说明见
+[charts/kafka/README.md](charts/kafka/README.md)。
+
 ---
 
 ## 四、镜像设计要点

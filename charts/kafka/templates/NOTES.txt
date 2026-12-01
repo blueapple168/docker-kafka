@@ -1,0 +1,58 @@
+{{- $isCombined := include "kafka.isCombined" . -}}
+{{- $ns := .Release.Namespace -}}
+{{- $fullname := include "kafka.fullname" . -}}
+{{- $svc := include "kafka.brokerServiceName" . -}}
+{{- $bp := int .Values.kafka.brokerPort -}}
+{{- if $isCombined }}
+Kafka 已部署（combined：broker 与 controller 合设，{{ int .Values.broker.replicaCount }} 个 Pod）
+{{- else }}
+Kafka 已部署（separated：controller {{ int .Values.controller.replicaCount }} 个 + broker {{ int .Values.broker.replicaCount }} 个）
+{{- end }}
+部署形态: {{ ternary "combined（合设）" "separated（分离）" (not (empty $isCombined)) }}
+镜像    : {{ include "kafka.image" . }}
+存储类  : broker = {{ include "kafka.storageClassDesc" (dict "persistence" .Values.broker.persistence) }}
+          {{- if not $isCombined }}
+          controller = {{ include "kafka.storageClassDesc" (dict "persistence" .Values.controller.persistence) }}
+          {{- end }}
+集群 ID : kubectl -n {{ $ns }} get secret {{ include "kafka.clusterIdSecretName" . }} -o jsonpath='{.data.cluster-id}' | base64 -d
+
+1) 看 Pod 状态：
+   kubectl -n {{ $ns }} get pod -l app.kubernetes.io/instance={{ .Release.Name }} -o wide
+
+2) 看某个 Pod 的启动日志（能看到 node.id 与 advertised.listeners 的实际取值）：
+   kubectl -n {{ $ns }} logs {{ include "kafka.brokerStsName" . }}-0 -f
+
+3) 应用侧引导地址（集群内）：
+   {{ $svc }}.{{ $ns }}.svc.{{ .Values.clusterDomain }}:{{ .Values.broker.service.port }}
+
+4) 连通性自测（列出 topic）：
+   kubectl -n {{ $ns }} exec -it {{ include "kafka.brokerStsName" . }}-0 -- \
+     /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:{{ $bp }} --list
+
+   注意：native 变体镜像里没有 bin/*.sh 脚本（只有 kafka.Kafka 一个二进制），
+   上面这条命令只适用于 jvm 变体；native 请用外部客户端连引导地址验证。
+{{- if .Values.broker.external.enabled }}
+
+5) 集群外访问（每个 broker 一个 Service，地址按 hostPattern 展开）：
+   模板: {{ .Values.broker.external.hostPattern }}
+   端口: {{ .Values.broker.external.advertisedPort | default .Values.kafka.externalPort }}
+   对应 Service：
+   kubectl -n {{ $ns }} get svc -l app.kubernetes.io/component=broker-external
+   注意：客户端必须能解析 hostPattern 展开后的域名，否则 bootstrap 成功后连不上具体 broker。
+{{- end }}
+{{- if eq (toString .Values.podManagementPolicy) "Parallel" }}
+
+注意（滚动升级）：
+   当前 podManagementPolicy=Parallel。这是 KRaft 冷启动的必需项 ——
+   3 节点仲裁组在只有一个 Pod 起来时选不出 leader，OrderedReady 会死锁。
+   代价是改 Pod 模板时全部 Pod 会同时重建。生产环境做版本升级请：
+     1) helm upgrade 时加 --set updateStrategy.type=OnDelete
+     2) kubectl -n {{ $ns }} delete pod <sts>-<n> 逐个删除，观察新 Pod Ready 再删下一个
+{{- end }}
+{{- if $isCombined }}
+
+注意（部署形态）：
+   combined 模式下 controller 与 broker 同 Pod，node.id 从 broker.nodeIdBase
+   （默认 100）开始编号。要扩到更大规模或做资源隔离，请改用 mode=separated
+   ——但那是重建集群，不能原地切换（PVC 里的 meta.properties 记着旧角色）。
+{{- end }}

@@ -1,0 +1,235 @@
+{{- $sts := include "kafka.brokerStsName" . -}}
+{{- $headless := include "kafka.brokerHeadlessName" . -}}
+{{- $isCombined := include "kafka.isCombined" . -}}
+{{- $storageClass := include "kafka.storageClass" (dict "persistence" .Values.broker.persistence) -}}
+{{- include "kafka.validate" . -}}
+{{- /*
+  broker StatefulSet
+
+  combined 模式下它就是整个集群（broker + controller 同 Pod），
+  separated 模式下只承担 broker 角色。
+*/}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $sts }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "kafka.labels" . | nindent 4 }}
+    app.kubernetes.io/component: broker
+spec:
+  replicas: {{ int .Values.broker.replicaCount }}
+  serviceName: {{ $headless }}
+  podManagementPolicy: {{ .Values.podManagementPolicy }}
+  selector:
+    matchLabels:
+      {{- include "kafka.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: broker
+  updateStrategy:
+    type: {{ .Values.updateStrategy.type }}
+  template:
+    metadata:
+      labels:
+        {{- include "kafka.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: broker
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      {{- with include "kafka.pullSecrets" . }}
+      imagePullSecrets:
+        {{- . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "kafka.serviceAccountName" . }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      # 关掉 Service 环境变量注入：Kafka 的 KAFKA_* 命名空间很宽，
+      # 集群里 Service 一多容易撞名，也会把 env 撑得很难读
+      enableServiceLinks: false
+      {{- if .Values.affinity }}
+      affinity:
+        {{- toYaml .Values.affinity | nindent 8 }}
+      {{- else if .Values.podAntiAffinity.enabled }}
+      affinity:
+        podAntiAffinity:
+          {{- if eq .Values.podAntiAffinity.type "hard" }}
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  {{- include "kafka.selectorLabels" . | nindent 18 }}
+                  app.kubernetes.io/component: broker
+          {{- else }}
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "kafka.selectorLabels" . | nindent 20 }}
+                    app.kubernetes.io/component: broker
+          {{- end }}
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if or (not .Values.broker.persistence.enabled) .Values.extraVolumes }}
+      volumes:
+        {{- if not .Values.broker.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+      containers:
+        - name: kafka
+          image: {{ include "kafka.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- /*
+            node.id 与 advertised.listeners 依赖 Pod 序号，静态渲染不出来，
+            所以用一层极薄的 shell 包装：算出这两个值后原样交给镜像自带的
+            /etc/kafka/docker/run（它负责把 KAFKA_* 变成 server.properties、
+            格式化存储、再启动进程）。
+
+            刻意不覆盖 entrypoint 里的任何逻辑：官方镜像的 setup 阶段会检查
+            /opt/kafka/config 可写、按 CLUSTER_ID 格式化存储，重写一遍只会引入偏差。
+            args 里也不写注释 —— 它会被原样渲染进 Pod spec，kubectl describe
+            和平台 UI 里很吵，说明统一放在模板注释里。
+          */}}
+          command:
+            - /bin/bash
+            - -c
+          args:
+            - |
+              set -euo pipefail
+
+              ordinal="${POD_NAME##*-}"
+              export KAFKA_NODE_ID=$(( ordinal + {{ int .Values.broker.nodeIdBase }} ))
+              export KAFKA_ADVERTISED_LISTENERS="PLAINTEXT://${POD_NAME}.{{ $headless }}.{{ .Release.Namespace }}.svc.{{ .Values.clusterDomain }}:{{ int .Values.kafka.brokerPort }}"
+              {{- if .Values.broker.external.enabled }}
+              HOST_PATTERN={{ .Values.broker.external.hostPattern | quote }}
+              ext_host="${HOST_PATTERN/{ordinal}/$ordinal}"
+              export KAFKA_ADVERTISED_LISTENERS="${KAFKA_ADVERTISED_LISTENERS},EXTERNAL://${ext_host}:{{ .Values.broker.external.advertisedPort | default .Values.kafka.externalPort }}"
+              {{- end }}
+              echo "==> broker node.id=${KAFKA_NODE_ID} advertised=${KAFKA_ADVERTISED_LISTENERS}"
+              exec /etc/kafka/docker/run
+          ports:
+            - name: broker
+              containerPort: {{ int .Values.kafka.brokerPort }}
+              protocol: TCP
+            {{- if $isCombined }}
+            - name: controller
+              containerPort: {{ int .Values.kafka.controllerPort }}
+              protocol: TCP
+            {{- end }}
+            {{- if .Values.broker.external.enabled }}
+            - name: external
+              containerPort: {{ int .Values.kafka.externalPort }}
+              protocol: TCP
+            {{- end }}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: metadata.name
+            - name: CLUSTER_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "kafka.clusterIdSecretName" . }}
+                  key: cluster-id
+            - name: KAFKA_PROCESS_ROLES
+              value: {{ ternary "broker,controller" "broker" (not (empty $isCombined)) | quote }}
+            - name: KAFKA_LISTENERS
+              value: {{ include "kafka.brokerListeners" . | quote }}
+            - name: KAFKA_CONTROLLER_LISTENER_NAMES
+              value: "CONTROLLER"
+            - name: KAFKA_LISTENER_SECURITY_PROTOCOL_MAP
+              value: {{ .Values.kafka.listenerSecurityProtocolMap | quote }}
+            - name: KAFKA_INTER_BROKER_LISTENER_NAME
+              value: {{ .Values.kafka.interBrokerListenerName | quote }}
+            - name: KAFKA_CONTROLLER_QUORUM_VOTERS
+              value: {{ include "kafka.controllerQuorumVoters" . | quote }}
+            - name: KAFKA_LOG_DIRS
+              value: {{ .Values.kafka.logDirs | quote }}
+            {{- with .Values.broker.heapOpts }}
+            - name: KAFKA_HEAP_OPTS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- include "kafka.configEnv" . | nindent 12 }}
+            {{- with .Values.kafka.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          resources:
+            {{- toYaml .Values.broker.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ .Values.kafka.logDirs }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- if .Values.startupProbe.enabled }}
+          startupProbe:
+            tcpSocket:
+              port: broker
+            timeoutSeconds: {{ .Values.startupProbe.timeoutSeconds }}
+            periodSeconds: {{ .Values.startupProbe.periodSeconds }}
+            successThreshold: 1
+            failureThreshold: {{ .Values.startupProbe.failureThreshold }}
+          {{- end }}
+          {{- if .Values.readinessProbe.enabled }}
+          readinessProbe:
+            tcpSocket:
+              port: broker
+            initialDelaySeconds: {{ .Values.readinessProbe.initialDelaySeconds }}
+            timeoutSeconds: {{ .Values.readinessProbe.timeoutSeconds }}
+            periodSeconds: {{ .Values.readinessProbe.periodSeconds }}
+            successThreshold: 1
+            failureThreshold: {{ .Values.readinessProbe.failureThreshold }}
+          {{- end }}
+          {{- if .Values.livenessProbe.enabled }}
+          livenessProbe:
+            tcpSocket:
+              port: broker
+            initialDelaySeconds: {{ .Values.livenessProbe.initialDelaySeconds }}
+            timeoutSeconds: {{ .Values.livenessProbe.timeoutSeconds }}
+            periodSeconds: {{ .Values.livenessProbe.periodSeconds }}
+            successThreshold: 1
+            failureThreshold: {{ .Values.livenessProbe.failureThreshold }}
+          {{- end }}
+  {{- if .Values.broker.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          {{- include "kafka.selectorLabels" . | nindent 10 }}
+      spec:
+        accessModes:
+          {{- toYaml .Values.broker.persistence.accessModes | nindent 10 }}
+        {{- if eq .Values.broker.persistence.storageClass "-" }}
+        storageClassName: ""
+        {{- else if $storageClass }}
+        storageClassName: {{ $storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.broker.persistence.size }}
+  {{- end }}

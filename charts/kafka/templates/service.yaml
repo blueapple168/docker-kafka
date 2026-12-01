@@ -1,0 +1,34 @@
+{{- /*
+  broker 引导 Service（ClusterIP）
+
+  只用来「找到第一个 broker」：客户端连上任意一个 Pod 拿到元数据后，会按
+  advertised.listeners 里的 Pod DNS 直连具体的 broker。所以：
+    - 不需要会话保持（客户端只在这里做一次 bootstrap）；
+    - 不需要 NodePort / LoadBalancer —— 即使改成 NodePort，客户端拿到的
+      advertised 地址仍然是集群内 Pod DNS，集群外照样连不上。
+      真正的集群外访问请用 broker.external（每 Pod 一个 Service）。
+*/ -}}
+{{- if .Values.broker.service.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "kafka.brokerServiceName" . }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "kafka.labels" . | nindent 4 }}
+    app.kubernetes.io/component: broker
+  {{- with .Values.broker.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.broker.service.type }}
+  ports:
+    - name: broker
+      port: {{ .Values.broker.service.port }}
+      targetPort: broker
+      protocol: TCP
+  selector:
+    {{- include "kafka.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: broker
+{{- end }}

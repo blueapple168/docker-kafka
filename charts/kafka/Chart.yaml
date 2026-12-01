@@ -1,0 +1,27 @@
+apiVersion: v2
+name: kafka
+description: |
+  Apache Kafka（KRaft 模式，无 ZooKeeper；国产信创基础镜像：统信 UOS Server 20），
+  一份 chart 支持两种部署形态：mode=combined（broker 与 controller 合设，资源占用小）
+  与 mode=separated（controller 仲裁组与 broker 分离，生产推荐）。
+  镜像可整体替换（registry / repository / tag / digest），默认指向 UOS 重新打包的
+  ghcr.io/blueapple168/kafka，支持 jvm 与 native（GraalVM AOT）两个变体。
+  支持 StorageClass 自动探测、values JSON Schema 校验、表单 descriptor，
+  以及卸载时 PVC / Secret / RBAC 全量回收。
+type: application
+version: 1.0.0
+appVersion: "4.4.0"
+kubeVersion: ">=1.24.0-0"
+icon: https://kafka.apache.org/logos/kafka_logo--simple.png
+keywords:
+  - kafka
+  - kraft
+  - streaming
+  - message-queue
+  - event-streaming
+home: https://github.com/blueapple168/docker-kafka
+sources:
+  - https://github.com/blueapple168/docker-kafka
+  - https://github.com/apache/kafka
+maintainers:
+  - name: blueapple

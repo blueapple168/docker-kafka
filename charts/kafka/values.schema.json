@@ -1,0 +1,491 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://mop.cnpc/charts/kafka/values.schema.json",
+  "title": "Apache Kafka Helm Chart Values",
+  "description": "kafka chart 的 values 校验规则。helm lint / install / upgrade 会依据本文件校验 values；平台安装表单也基于本文件做字段校验。语义层面的约束（node.id 区间是否重叠、仲裁组是否为奇数等）在 templates/_validate.tpl 里，那里能给出更具体的中文提示。",
+  "type": "object",
+  "additionalProperties": true,
+  "definitions": {
+    "k8sQuantity": {
+      "type": "string",
+      "pattern": "^[0-9]+(\\.[0-9]+)?(Ki|Mi|Gi|Ti|Pi|Ei|n|u|m|k|M|G|T|P|E)?$",
+      "description": "Kubernetes 资源数量，例如 500m / 1 / 1Gi"
+    },
+    "storageSize": {
+      "type": "string",
+      "pattern": "^[0-9]+(\\.[0-9]+)?(Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)?$",
+      "description": "存储容量，例如 50Gi / 500G"
+    },
+    "resourceRequirements": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "limits": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "cpu": { "$ref": "#/definitions/k8sQuantity" },
+            "memory": { "$ref": "#/definitions/k8sQuantity" }
+          }
+        },
+        "requests": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "cpu": { "$ref": "#/definitions/k8sQuantity" },
+            "memory": { "$ref": "#/definitions/k8sQuantity" }
+          }
+        }
+      }
+    },
+    "probe": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "initialDelaySeconds": { "type": "integer", "minimum": 0 },
+        "timeoutSeconds": { "type": "integer", "minimum": 1 },
+        "periodSeconds": { "type": "integer", "minimum": 1 },
+        "failureThreshold": { "type": "integer", "minimum": 1 },
+        "successThreshold": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "labels": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "pullSecret": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 }
+      }
+    },
+    "persistence": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "false 时使用 emptyDir（仅测试）"
+        },
+        "size": {
+          "$ref": "#/definitions/storageSize",
+          "description": "单个 Pod 的 PVC 容量"
+        },
+        "storageClass": {
+          "type": "string",
+          "description": "留空 = 自动探测集群 StorageClass；填 \"-\" = 显式 storageClassName: \"\"；填具体名称 = 直接使用"
+        },
+        "autoDetect": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "prefer": {
+              "type": "array",
+              "items": { "type": "string" }
+            }
+          }
+        },
+        "accessModes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "enum": ["ReadWriteOnce", "ReadOnlyMany", "ReadWriteMany", "ReadWriteOncePod"]
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "enabled": { "const": true } },
+            "required": ["enabled"]
+          },
+          "then": {
+            "required": ["size"],
+            "properties": { "size": { "minLength": 1 } }
+          }
+        }
+      ]
+    }
+  },
+  "properties": {
+    "global": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "平台注入的全局字段（保留位，不做限制）"
+    },
+
+    "mode": {
+      "type": "string",
+      "enum": ["combined", "separated"],
+      "description": "部署形态：combined = broker 与 controller 合设（资源占用小）；separated = controller 仲裁组与 broker 分离（生产推荐）。部署后不可原地切换"
+    },
+
+    "clusterId": {
+      "type": "string",
+      "pattern": "^$|^[A-Za-z0-9_-]{22}$",
+      "description": "KRaft 集群 ID，22 位 base64url 字符串；留空则自动生成并写入 Secret，helm upgrade 复用同一个值"
+    },
+
+    "nameOverride": {
+      "type": "string",
+      "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+      "maxLength": 63,
+      "description": "覆盖 chart 名；须符合 DNS-1123 label 规范"
+    },
+    "fullnameOverride": {
+      "type": "string",
+      "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+      "maxLength": 63,
+      "description": "覆盖完整资源名前缀（StatefulSet / Service / PVC 前缀）；同一命名空间部署多套集群时必须不同"
+    },
+    "clusterDomain": {
+      "type": "string",
+      "minLength": 1,
+      "description": "集群 DNS 后缀，用于拼 Pod 的 FQDN 写进 advertised.listeners 与 controller.quorum.voters"
+    },
+
+    "image": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["repository"],
+      "properties": {
+        "registry": {
+          "type": "string",
+          "description": "镜像仓库地址，留空表示直连 repository"
+        },
+        "repository": {
+          "type": "string",
+          "minLength": 1,
+          "description": "镜像名，例如 blueapple168/kafka"
+        },
+        "variant": {
+          "type": "string",
+          "enum": ["jvm", "native"],
+          "description": "jvm = Temurin JRE 版；native = GraalVM AOT 原生二进制版"
+        },
+        "tag": {
+          "type": "string",
+          "description": "镜像 tag；留空按 appVersion + variant 推导（4.4.0-uos / 4.4.0-native-uos）"
+        },
+        "digest": {
+          "type": "string",
+          "pattern": "^$|^sha256:[a-f0-9]{64}$",
+          "description": "镜像 digest；填了就忽略 tag，用于锁定不可变版本"
+        },
+        "pullPolicy": {
+          "type": "string",
+          "enum": ["Always", "IfNotPresent", "Never"]
+        },
+        "pullSecrets": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/pullSecret" },
+          "description": "留空则自动从 ServiceAccount 继承 imagePullSecrets"
+        }
+      }
+    },
+
+    "kafka": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "brokerPort": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "description": "broker 对客户端暴露的端口"
+        },
+        "controllerPort": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "description": "controller 仲裁端口（仅集群内部使用）"
+        },
+        "externalPort": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "description": "外部访问端口（broker.external.enabled=true 时生效）"
+        },
+        "logDirs": {
+          "type": "string",
+          "pattern": "^/",
+          "description": "数据目录，同时作为 PVC 挂载点与 log.dirs"
+        },
+        "interBrokerListenerName": {
+          "type": "string",
+          "minLength": 1,
+          "description": "broker 之间通信用的监听器名称"
+        },
+        "listenerSecurityProtocolMap": {
+          "type": "string",
+          "minLength": 1,
+          "description": "监听器名与安全协议映射"
+        },
+        "config": {
+          "type": "object",
+          "additionalProperties": {
+            "type": ["string", "number", "boolean"]
+          },
+          "description": "追加/覆盖 server.properties 的任意配置，键写 Kafka 原始配置名（含点号）；chart 会转成 KAFKA_<大写_下划线> 环境变量"
+        },
+        "extraEnv": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "required": ["name"],
+            "properties": {
+              "name": { "type": "string", "minLength": 1 },
+              "value": { "type": ["string", "number", "boolean"] },
+              "valueFrom": { "type": "object", "additionalProperties": true }
+            }
+          },
+          "description": "追加到容器的原始环境变量，元素为 {name, value} 或 {name, valueFrom}"
+        }
+      }
+    },
+
+    "controller": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "仅 mode=separated 时生效；combined 模式下除 nodeIdBase 之外全部忽略",
+      "properties": {
+        "replicaCount": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9,
+          "description": "controller 副本数；KRaft 静态仲裁组建议 3（奇数，容忍 1 个故障）"
+        },
+        "nodeIdBase": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "node.id 起始值，第 i 个 Pod 的 node.id = nodeIdBase + i"
+        },
+        "heapOpts": {
+          "type": "string",
+          "description": "JVM 堆参数（native 变体忽略）"
+        },
+        "persistence": { "$ref": "#/definitions/persistence" },
+        "resources": { "$ref": "#/definitions/resourceRequirements" }
+      }
+    },
+
+    "broker": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "replicaCount": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 99,
+          "description": "broker 副本数；combined 模式下等于集群 Pod 总数"
+        },
+        "nodeIdBase": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "node.id 起始值；separated 模式下必须与 controller.nodeIdBase 错开"
+        },
+        "heapOpts": {
+          "type": "string",
+          "description": "JVM 堆参数（native 变体忽略）"
+        },
+        "persistence": { "$ref": "#/definitions/persistence" },
+        "resources": { "$ref": "#/definitions/resourceRequirements" },
+        "service": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "type": {
+              "type": "string",
+              "enum": ["ClusterIP", "NodePort", "LoadBalancer"]
+            },
+            "port": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "annotations": { "$ref": "#/definitions/labels" }
+          }
+        },
+        "external": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "集群外访问：为每个 broker Pod 单独创建 Service，并在 advertised.listeners 里追加 EXTERNAL 监听器",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "type": {
+              "type": "string",
+              "enum": ["NodePort", "LoadBalancer"]
+            },
+            "hostPattern": {
+              "type": "string",
+              "description": "外部地址模板，{ordinal} 会被替换成 Pod 序号，例如 kafka-{ordinal}.corp.example.com；开启 external 时必填"
+            },
+            "advertisedPort": {
+              "type": ["string", "integer"],
+              "description": "客户端实际连接用的端口；NodePort 场景填分配的 nodePort，留空则取 kafka.externalPort"
+            },
+            "annotations": { "$ref": "#/definitions/labels" },
+            "nodePorts": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 30000,
+                "maximum": 32767
+              },
+              "description": "按 Pod 序号顺序显式指定 nodePort；不填则由集群自动分配"
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": { "enabled": { "const": true } },
+                "required": ["enabled"]
+              },
+              "then": {
+                "required": ["hostPattern"],
+                "properties": { "hostPattern": { "minLength": 1 } }
+              }
+            }
+          ]
+        }
+      }
+    },
+
+    "podSecurityContext": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "runAsUser": { "type": "integer", "minimum": 0 },
+        "runAsGroup": { "type": "integer", "minimum": 0 },
+        "fsGroup": { "type": "integer", "minimum": 0 },
+        "runAsNonRoot": { "type": "boolean" },
+        "fsGroupChangePolicy": {
+          "type": "string",
+          "enum": ["Always", "OnRootMismatch"]
+        }
+      }
+    },
+
+    "containerSecurityContext": {
+      "type": "object",
+      "additionalProperties": true
+    },
+
+    "livenessProbe": { "$ref": "#/definitions/probe" },
+    "readinessProbe": { "$ref": "#/definitions/probe" },
+    "startupProbe": { "$ref": "#/definitions/probe" },
+
+    "podAntiAffinity": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "type": { "type": "string", "enum": ["soft", "hard"] }
+      }
+    },
+
+    "nodeSelector": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "tolerations": {
+      "type": "array",
+      "items": { "type": "object", "additionalProperties": true }
+    },
+    "affinity": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "topologySpreadConstraints": {
+      "type": "array",
+      "items": { "type": "object", "additionalProperties": true }
+    },
+    "podAnnotations": { "$ref": "#/definitions/labels" },
+    "podLabels": { "$ref": "#/definitions/labels" },
+
+    "extraVolumes": {
+      "type": "array",
+      "items": { "type": "object", "additionalProperties": true },
+      "description": "追加到 Pod 的 volumes，用于挂载 TLS 证书等（/etc/kafka/secrets）"
+    },
+    "extraVolumeMounts": {
+      "type": "array",
+      "items": { "type": "object", "additionalProperties": true },
+      "description": "追加到 kafka 容器的 volumeMounts"
+    },
+
+    "terminationGracePeriodSeconds": { "type": "integer", "minimum": 0 },
+
+    "updateStrategy": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "type": { "type": "string", "enum": ["RollingUpdate", "OnDelete"] }
+      }
+    },
+
+    "podManagementPolicy": {
+      "type": "string",
+      "enum": ["Parallel", "OrderedReady"],
+      "description": "KRaft 冷启动必须 Parallel；OrderedReady 会让 0 号 Pod 永远等不到 Ready"
+    },
+
+    "serviceAccount": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "create": { "type": "boolean" },
+        "name": { "type": "string" },
+        "annotations": { "$ref": "#/definitions/labels" }
+      }
+    },
+
+    "podDisruptionBudget": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "maxUnavailable": { "type": "integer", "minimum": 1 }
+      }
+    },
+
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "allowExternalClients": { "type": "boolean" }
+      }
+    },
+
+    "cleanup": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "是否启用 post-delete Hook 自动清理 PVC 与 cluster-id Secret"
+        },
+        "waitTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 600,
+          "description": "等 Pod 退出的最长时间；Pod 未退净时删 PVC 会卡在 Terminating"
+        },
+        "backoffLimit": { "type": "integer", "minimum": 0 },
+        "ttlSecondsAfterFinished": { "type": "integer", "minimum": 0 },
+        "resources": {
+          "$ref": "#/definitions/resourceRequirements",
+          "description": "Hook Job 资源声明；命名空间有 ResourceQuota 时必须给值，否则 Job 会被 quota 拒绝"
+        }
+      }
+    }
+  }
+}

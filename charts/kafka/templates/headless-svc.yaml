@@ -1,0 +1,66 @@
+{{- /*
+  headless Service
+
+  StatefulSet 的 serviceName 必须指向它，Pod 才会拿到
+  <pod>.<headless>.<ns>.svc.<clusterDomain> 这个稳定的 DNS 名 ——
+  controller.quorum.voters 与 advertised.listeners 都依赖它。
+
+  publishNotReadyAddresses: true 是硬要求：
+  3 节点仲裁组在只有一个 Pod 起来时选不出 leader，该 Pod 的端口也就不会开始服务，
+  如果 headless 只发布 Ready 的地址，其它节点永远解析不到它，形成死锁。
+*/ -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "kafka.brokerHeadlessName" . }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "kafka.labels" . | nindent 4 }}
+    app.kubernetes.io/component: broker
+spec:
+  type: ClusterIP
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+    - name: broker
+      port: {{ .Values.kafka.brokerPort }}
+      targetPort: broker
+      protocol: TCP
+    {{- if include "kafka.isCombined" . }}
+    - name: controller
+      port: {{ .Values.kafka.controllerPort }}
+      targetPort: controller
+      protocol: TCP
+    {{- end }}
+    {{- if .Values.broker.external.enabled }}
+    - name: external
+      port: {{ .Values.kafka.externalPort }}
+      targetPort: external
+      protocol: TCP
+    {{- end }}
+  selector:
+    {{- include "kafka.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: broker
+{{- if not (include "kafka.isCombined" .) }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "kafka.controllerHeadlessName" . }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "kafka.labels" . | nindent 4 }}
+    app.kubernetes.io/component: controller
+spec:
+  type: ClusterIP
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+    - name: controller
+      port: {{ .Values.kafka.controllerPort }}
+      targetPort: controller
+      protocol: TCP
+  selector:
+    {{- include "kafka.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: controller
+{{- end }}

@@ -1,0 +1,543 @@
+# ============================================================================
+# Apache Kafka —— values 表单描述文件（ALM / Tectonic descriptor）
+#
+# 平台读取本文件来渲染安装/配置表单：
+#   urn:alm:descriptor:com.tectonic.ui:fieldGroup:<组名>   字段归入哪个区块
+#   urn:alm:descriptor:com.tectonic.ui:<控件>              控件类型
+#   urn:alm:descriptor:com.tectonic.default:<值>           表单默认值
+#   urn:alm:descriptor:com.tectonic.ui:fieldDependency:<path>:<value>
+#                                                          条件显示（依赖字段取该值时才出现）
+#   urn:alm:descriptor:label:en / label:zh                 中英文标签
+#   urn:alm:descriptor:description:en / description:zh     中英文说明
+#
+# 控件类型：text / password / booleanSwitch / textarray / select /
+#           resourceRequirements / imagePullPolicy / number
+#
+# 注意 select 的写法：一个选项一条描述符，不能逗号拼在一行
+#   - 'urn:alm:descriptor:com.tectonic.ui:select:combined'
+#   - 'urn:alm:descriptor:com.tectonic.ui:select:separated'
+# 写成 select:combined,separated 会被平台当作唯一选项 "combined,separated"，
+# 表单退化成文本框、placeholder 显示整串，选出来的值也是整串。
+#
+# 校验规则不在这里，而在同目录的 values.schema.json —— helm lint / install /
+# upgrade 会用它对 values 做强制校验；表单提交前也调它做预校验。
+# 本文件只负责「怎么显示」，values.schema.json 负责「合不合法」，
+# 语义约束（node.id 区间、仲裁组奇数等）在 templates/_validate.tpl。
+# ============================================================================
+descriptors:
+  # ------------------------------ 基础配置 ------------------------------
+  - path: mode
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:basicConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:select:combined'
+      - 'urn:alm:descriptor:com.tectonic.ui:select:separated'
+      - 'urn:alm:descriptor:com.tectonic.default:combined'
+      - 'urn:alm:descriptor:label:en:Deployment Mode'
+      - 'urn:alm:descriptor:label:zh:部署形态'
+      - 'urn:alm:descriptor:description:en:combined = broker and controller co-located; separated = dedicated controller quorum + brokers'
+      - 'urn:alm:descriptor:description:zh:combined = broker 与 controller 合设，Pod 数少、资源占用小，适合测试与中小规模；separated = controller 独立 3 副本组成仲裁组、broker 单独扩缩容，生产推荐。部署后不能原地切换（PVC 里的 meta.properties 记着旧角色）'
+
+  - path: fullnameOverride
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:basicConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:'
+      - 'urn:alm:descriptor:label:en:Kafka Cluster Name'
+      - 'urn:alm:descriptor:label:zh:Kafka 集群名称'
+      - 'urn:alm:descriptor:description:en:Override the resource name prefix; leave empty to use <release>-<chart>'
+      - 'urn:alm:descriptor:description:zh:资源名前缀（StatefulSet / Service / PVC 均以此开头）。留空则用 <release>-kafka；同一命名空间部署多套集群时必须填写且不能重复'
+
+  - path: image.registry
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:basicConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:ghcr.io'
+      - 'urn:alm:descriptor:label:en:Registry Address'
+      - 'urn:alm:descriptor:label:zh:镜像仓库地址'
+      - 'urn:alm:descriptor:description:en:Image registry address, leave empty to use repository directly'
+      - 'urn:alm:descriptor:description:zh:镜像仓库地址，留空则直接用镜像名拉取。换成内网私有仓库时改这里即可'
+
+  - path: image.repository
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:basicConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:blueapple168/kafka'
+      - 'urn:alm:descriptor:label:en:Image Repository'
+      - 'urn:alm:descriptor:label:zh:镜像名称'
+      - 'urn:alm:descriptor:description:en:Image repository, e.g. library/kafka'
+      - 'urn:alm:descriptor:description:zh:镜像名称，例如 library/kafka。要求镜像沿用官方 apache/kafka 4.x 的 docker 目录结构（/etc/kafka/docker/run + KAFKA_* 环境变量）'
+
+  - path: image.variant
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:basicConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:select:jvm'
+      - 'urn:alm:descriptor:com.tectonic.ui:select:native'
+      - 'urn:alm:descriptor:com.tectonic.default:jvm'
+      - 'urn:alm:descriptor:label:en:Image Variant'
+      - 'urn:alm:descriptor:label:zh:镜像变体'
+      - 'urn:alm:descriptor:description:en:jvm = Temurin JRE build; native = GraalVM AOT binary (lower memory, faster start)'
+      - 'urn:alm:descriptor:description:zh:jvm = Temurin JRE 版（带完整 bin/*.sh 工具，便于排障）；native = GraalVM AOT 原生二进制版（启动快、内存占用低，但镜像里没有 shell 工具脚本）。留空 tag 时按该值自动推导镜像 tag'
+
+  - path: image.tag
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:basicConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:'
+      - 'urn:alm:descriptor:label:en:Image Tag'
+      - 'urn:alm:descriptor:label:zh:镜像版本'
+      - 'urn:alm:descriptor:description:en:Leave empty to derive from appVersion + variant, e.g. 4.4.0-uos / 4.4.0-native-uos'
+      - 'urn:alm:descriptor:description:zh:留空则按 chart 的 appVersion 与镜像变体自动推导：jvm → 4.4.0-uos，native → 4.4.0-native-uos。手工指定可锁定到某个历史版本'
+
+  - path: image.digest
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:advancedConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:'
+      - 'urn:alm:descriptor:label:en:Image Digest'
+      - 'urn:alm:descriptor:label:zh:镜像 digest'
+      - 'urn:alm:descriptor:description:en:sha256:...; takes precedence over tag for immutable deployments'
+      - 'urn:alm:descriptor:description:zh:形如 sha256:...，填了就忽略 tag，用于锁定不可变版本（tag 被覆盖推送时也能保证拉到同一份镜像）'
+
+  - path: image.pullPolicy
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:basicConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:imagePullPolicy'
+      - 'urn:alm:descriptor:com.tectonic.default:IfNotPresent'
+      - 'urn:alm:descriptor:label:en:Image Pull Policy'
+      - 'urn:alm:descriptor:label:zh:镜像拉取策略'
+      - 'urn:alm:descriptor:description:en:Always / IfNotPresent / Never'
+      - 'urn:alm:descriptor:description:zh:镜像拉取策略，可选 Always / IfNotPresent / Never'
+
+  - path: image.pullSecrets
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:basicConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:textarray'
+      - 'urn:alm:descriptor:com.tectonic.default:'
+      - 'urn:alm:descriptor:label:en:Pull Registry Secret'
+      - 'urn:alm:descriptor:label:zh:镜像拉取 Secret'
+      - 'urn:alm:descriptor:description:en:Leave empty to inherit imagePullSecrets from the ServiceAccount'
+      - 'urn:alm:descriptor:description:zh:拉取私有镜像用的 Secret 名称。留空则自动继承 ServiceAccount 上已挂的 imagePullSecrets'
+
+  - path: clusterId
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:advancedConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:'
+      - 'urn:alm:descriptor:label:en:KRaft Cluster ID'
+      - 'urn:alm:descriptor:label:zh:KRaft 集群 ID'
+      - 'urn:alm:descriptor:description:en:22-char base64url UUID; leave empty to auto-generate and persist in a Secret'
+      - 'urn:alm:descriptor:description:zh:22 位 base64url 字符串，等价于 kafka-storage.sh random-uuid 的输出。留空则自动生成并写入 Secret，helm upgrade 复用同一个值。存储格式化之后不能再改，改了会报 cluster ID mismatch'
+
+  # ------------------------------ 存储 ------------------------------
+  - path: broker.persistence.enabled
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:basicConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:booleanSwitch'
+      - 'urn:alm:descriptor:com.tectonic.default:true'
+      - 'urn:alm:descriptor:label:en:Broker Persistence'
+      - 'urn:alm:descriptor:label:zh:broker 持久化'
+      - 'urn:alm:descriptor:description:en:Enable PVC for broker; disable to use emptyDir (testing only)'
+      - 'urn:alm:descriptor:description:zh:是否给 broker 用 PVC。关闭则用 emptyDir，仅用于测试，Pod 重建数据即丢失'
+
+  - path: broker.persistence.size
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:basicConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:50Gi'
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldDependency:broker.persistence.enabled:true'
+      - 'urn:alm:descriptor:label:en:Broker Storage Size'
+      - 'urn:alm:descriptor:label:zh:broker 单节点存储容量'
+      - 'urn:alm:descriptor:description:en:PVC size per broker pod, e.g. 50Gi'
+      - 'urn:alm:descriptor:description:zh:每个 broker Pod 的 PVC 容量。注意总容量 = 该值 × broker 副本数'
+
+  - path: broker.persistence.storageClass
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:basicConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:'
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldDependency:broker.persistence.enabled:true'
+      - 'urn:alm:descriptor:label:en:Broker StorageClass'
+      - 'urn:alm:descriptor:label:zh:broker 存储类'
+      - 'urn:alm:descriptor:description:en:Leave empty to auto-detect; use "-" to force storageClassName empty'
+      - 'urn:alm:descriptor:description:zh:留空则自动探测当前集群的 StorageClass（优先默认 SC，其次按预置关键字匹配）；填 - 表示不指定；也可直接填存储类名称'
+
+  - path: broker.persistence.autoDetect.enabled
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:advancedConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:booleanSwitch'
+      - 'urn:alm:descriptor:com.tectonic.default:true'
+      - 'urn:alm:descriptor:label:en:StorageClass Auto Detect'
+      - 'urn:alm:descriptor:label:zh:存储类自动探测'
+      - 'urn:alm:descriptor:description:en:Only effective when storageClass is empty'
+      - 'urn:alm:descriptor:description:zh:仅当存储类留空时生效：按 nfs / local-path / csi / nfs-client 关键字顺序匹配，都未命中则取名称排序第一个'
+
+  - path: controller.persistence.enabled
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:basicConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:booleanSwitch'
+      - 'urn:alm:descriptor:com.tectonic.default:true'
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldDependency:mode:separated'
+      - 'urn:alm:descriptor:label:en:Controller Persistence'
+      - 'urn:alm:descriptor:label:zh:controller 持久化'
+      - 'urn:alm:descriptor:description:en:Only effective in separated mode'
+      - 'urn:alm:descriptor:description:zh:仅 separated 模式生效。controller 只存元数据日志，容量需求远小于 broker'
+
+  - path: controller.persistence.size
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:basicConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:10Gi'
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldDependency:mode:separated'
+      - 'urn:alm:descriptor:label:en:Controller Storage Size'
+      - 'urn:alm:descriptor:label:zh:controller 单节点存储容量'
+      - 'urn:alm:descriptor:description:en:PVC size per controller pod'
+      - 'urn:alm:descriptor:description:zh:每个 controller Pod 的 PVC 容量。10Gi 通常足够（只存 __cluster_metadata）'
+
+  # ------------------------------ 集群参数 ------------------------------
+  - path: broker.replicaCount
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:clusterConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:3'
+      - 'urn:alm:descriptor:label:en:Broker Replicas'
+      - 'urn:alm:descriptor:label:zh:broker 副本数'
+      - 'urn:alm:descriptor:description:en:Number of broker pods; equals the total pod count in combined mode'
+      - 'urn:alm:descriptor:description:zh:broker Pod 数量。combined 模式下这就是整个集群的 Pod 数（此时同时承担 controller 角色），建议奇数且 >= 3'
+
+  - path: controller.replicaCount
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:clusterConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:3'
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldDependency:mode:separated'
+      - 'urn:alm:descriptor:label:en:Controller Replicas'
+      - 'urn:alm:descriptor:label:zh:controller 副本数'
+      - 'urn:alm:descriptor:description:en:Must be odd; 3 tolerates one failure'
+      - 'urn:alm:descriptor:description:zh:必须是奇数。3 副本容忍 1 个故障，4 副本同样只容忍 1 个故障却多占一份资源，因此不允许填偶数'
+
+  - path: kafka.brokerPort
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:clusterConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:9092'
+      - 'urn:alm:descriptor:label:en:Broker Port'
+      - 'urn:alm:descriptor:label:zh:broker 端口'
+      - 'urn:alm:descriptor:description:en:Client-facing port'
+      - 'urn:alm:descriptor:description:zh:Kafka 客户端连接的端口'
+
+  - path: kafka.controllerPort
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:clusterConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:9093'
+      - 'urn:alm:descriptor:label:en:Controller Port'
+      - 'urn:alm:descriptor:label:zh:controller 端口'
+      - 'urn:alm:descriptor:description:en:KRaft quorum port; internal only, never expose it'
+      - 'urn:alm:descriptor:description:zh:KRaft 仲裁端口，仅集群内部使用，不要对外暴露'
+
+  - path: kafka.logDirs
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:advancedConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:/var/lib/kafka/data'
+      - 'urn:alm:descriptor:label:en:Data Directory'
+      - 'urn:alm:descriptor:label:zh:数据目录'
+      - 'urn:alm:descriptor:description:en:Image convention is /var/lib/kafka/data; change only if the image differs'
+      - 'urn:alm:descriptor:description:zh:镜像约定为 /var/lib/kafka/data，同时作为 log.dirs 与 PVC 挂载点。非必要不要修改'
+
+  - path: broker.heapOpts
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:clusterConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:-Xmx2g -Xms2g'
+      - 'urn:alm:descriptor:label:en:Broker Heap'
+      - 'urn:alm:descriptor:label:zh:broker 堆参数'
+      - 'urn:alm:descriptor:description:en:JVM heap; ignored by the native variant'
+      - 'urn:alm:descriptor:description:zh:JVM 堆参数（KAFKA_HEAP_OPTS）。native 变体没有 JVM，该值被忽略。建议堆大小不超过内存 limit 的 60%，剩余留给页缓存'
+
+  - path: controller.heapOpts
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:clusterConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:-Xmx1g -Xms1g'
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldDependency:mode:separated'
+      - 'urn:alm:descriptor:label:en:Controller Heap'
+      - 'urn:alm:descriptor:label:zh:controller 堆参数'
+      - 'urn:alm:descriptor:description:en:JVM heap for controllers; ignored by the native variant'
+      - 'urn:alm:descriptor:description:zh:controller 的 JVM 堆参数。native 变体忽略'
+
+  - path: broker.resources
+    displayName: 'Broker Resource Requirements'
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:clusterConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:resourceRequirements'
+
+  - path: controller.resources
+    displayName: 'Controller Resource Requirements'
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:clusterConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:resourceRequirements'
+
+  # ------------------------------ 服务与外部访问 ------------------------------
+  - path: broker.service.enabled
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:basicConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:booleanSwitch'
+      - 'urn:alm:descriptor:com.tectonic.default:true'
+      - 'urn:alm:descriptor:label:en:Create Bootstrap Service'
+      - 'urn:alm:descriptor:label:zh:创建引导 Service'
+      - 'urn:alm:descriptor:description:en:ClusterIP service used only for bootstrapping'
+      - 'urn:alm:descriptor:description:zh:集群内的引导 Service（ClusterIP）。客户端连上它拿到元数据后，会按 advertised.listeners 里的 Pod DNS 直连具体 broker'
+
+  - path: broker.service.port
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:basicConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:9092'
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldDependency:broker.service.enabled:true'
+      - 'urn:alm:descriptor:label:en:Bootstrap Service Port'
+      - 'urn:alm:descriptor:label:zh:引导 Service 端口'
+      - 'urn:alm:descriptor:description:en:Usually the same as kafka.brokerPort'
+      - 'urn:alm:descriptor:description:zh:一般与 broker 端口一致，保持 9092 即可'
+
+  - path: broker.external.enabled
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:advancedConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:booleanSwitch'
+      - 'urn:alm:descriptor:com.tectonic.default:false'
+      - 'urn:alm:descriptor:label:en:External Access'
+      - 'urn:alm:descriptor:label:zh:开启集群外访问'
+      - 'urn:alm:descriptor:description:en:Create one Service per broker and add an EXTERNAL listener'
+      - 'urn:alm:descriptor:description:zh:为每个 broker Pod 单独创建一个 Service，并在 advertised.listeners 里追加 EXTERNAL 监听器。必须一个 Pod 一个 Service —— 3 个 broker 挂在一个 Service 后面会被负载均衡到错误节点'
+
+  - path: broker.external.type
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:advancedConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:select:NodePort'
+      - 'urn:alm:descriptor:com.tectonic.ui:select:LoadBalancer'
+      - 'urn:alm:descriptor:com.tectonic.default:NodePort'
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldDependency:broker.external.enabled:true'
+      - 'urn:alm:descriptor:label:en:External Service Type'
+      - 'urn:alm:descriptor:label:zh:外部 Service 类型'
+      - 'urn:alm:descriptor:description:en:NodePort or LoadBalancer'
+      - 'urn:alm:descriptor:description:zh:NodePort = 占用宿主机端口；LoadBalancer = 由负载均衡器分配地址（需要 LB 插件或 MetalLB）'
+
+  - path: broker.external.hostPattern
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:advancedConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:'
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldDependency:broker.external.enabled:true'
+      - 'urn:alm:descriptor:label:en:External Host Pattern'
+      - 'urn:alm:descriptor:label:zh:外部地址模板'
+      - 'urn:alm:descriptor:description:en:Must be resolvable by external clients; {ordinal} is replaced with the pod ordinal'
+      - 'urn:alm:descriptor:description:zh:必须能被集群外客户端解析。{ordinal} 会被替换成 Pod 序号，例如 kafka-{ordinal}.corp.example.com 展开为 kafka-0 / kafka-1 / kafka-2。开启外部访问时必填'
+
+  - path: broker.external.advertisedPort
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:advancedConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:'
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldDependency:broker.external.enabled:true'
+      - 'urn:alm:descriptor:label:en:Advertised External Port'
+      - 'urn:alm:descriptor:label:zh:外部宣告端口'
+      - 'urn:alm:descriptor:description:en:Port clients actually connect to; use the nodePort for NodePort mode'
+      - 'urn:alm:descriptor:description:zh:客户端实际连接用的端口。NodePort 模式必须填你分配的 nodePort；LoadBalancer 模式一般与 kafka.externalPort 相同。留空则取 kafka.externalPort'
+
+  - path: broker.external.nodePorts
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:advancedConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:textarray'
+      - 'urn:alm:descriptor:com.tectonic.default:'
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldDependency:broker.external.enabled:true'
+      - 'urn:alm:descriptor:label:en:NodePorts'
+      - 'urn:alm:descriptor:label:zh:宿主机端口列表'
+      - 'urn:alm:descriptor:description:en:One nodePort per broker, in pod ordinal order; leave empty to let the cluster assign'
+      - 'urn:alm:descriptor:description:zh:按 Pod 序号顺序给每个 broker 指定 nodePort（如 30092,30093,30094）。不填则由集群自动分配，但此时你无法提前知道端口，必须手工把「外部宣告端口」填成分配到的值'
+
+  # ------------------------------ 高级配置 ------------------------------
+  - path: podSecurityContext.runAsUser
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:advancedConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:1000'
+      - 'urn:alm:descriptor:label:en:Run As User'
+      - 'urn:alm:descriptor:label:zh:运行用户 UID'
+      - 'urn:alm:descriptor:description:en:Must match the appuser UID inside the image'
+      - 'urn:alm:descriptor:description:zh:必须与镜像内 appuser 的 UID 一致（默认 1000）。三个值不一致会导致 PVC 写不进去'
+
+  - path: podSecurityContext.runAsGroup
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:advancedConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:1000'
+      - 'urn:alm:descriptor:label:en:Run As Group'
+      - 'urn:alm:descriptor:label:zh:运行用户组 GID'
+      - 'urn:alm:descriptor:description:en:Should match runAsUser'
+      - 'urn:alm:descriptor:description:zh:一般与运行用户 UID 保持一致'
+
+  - path: podSecurityContext.fsGroup
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:advancedConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:1000'
+      - 'urn:alm:descriptor:label:en:FS Group'
+      - 'urn:alm:descriptor:label:zh:文件系统组 GID'
+      - 'urn:alm:descriptor:description:en:Kubelet chowns the PVC to this group'
+      - 'urn:alm:descriptor:description:zh:kubelet 会把 PVC 的属组改成该 GID。与运行用户不一致会导致数据目录不可写'
+
+  - path: podAntiAffinity.enabled
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:advancedConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:booleanSwitch'
+      - 'urn:alm:descriptor:com.tectonic.default:true'
+      - 'urn:alm:descriptor:label:en:Pod Anti Affinity'
+      - 'urn:alm:descriptor:label:zh:启用 Pod 反亲和'
+      - 'urn:alm:descriptor:description:en:Spread replicas across nodes'
+      - 'urn:alm:descriptor:description:zh:尽量把副本分散到不同宿主机，避免单机故障导致集群不可用'
+
+  - path: podAntiAffinity.type
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:advancedConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:select:soft'
+      - 'urn:alm:descriptor:com.tectonic.ui:select:hard'
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldDependency:podAntiAffinity.enabled:true'
+      - 'urn:alm:descriptor:com.tectonic.default:soft'
+      - 'urn:alm:descriptor:label:en:Anti Affinity Type'
+      - 'urn:alm:descriptor:label:zh:反亲和类型'
+      - 'urn:alm:descriptor:description:en:soft = preferredDuringScheduling (recommended); hard = required, may leave pods Pending'
+      - 'urn:alm:descriptor:description:zh:soft = 尽量分散（推荐）；hard = 强制分散，节点数不足时会 Pending'
+
+  - path: podDisruptionBudget.enabled
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:advancedConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:booleanSwitch'
+      - 'urn:alm:descriptor:com.tectonic.default:false'
+      - 'urn:alm:descriptor:label:en:PodDisruptionBudget'
+      - 'urn:alm:descriptor:label:zh:启用 PDB'
+      - 'urn:alm:descriptor:description:en:Protect availability during node drain'
+      - 'urn:alm:descriptor:description:zh:节点维护驱逐时保护可用性。Kafka 是有状态服务，建议开启并把「最大不可用副本数」保持为 1'
+
+  - path: podDisruptionBudget.maxUnavailable
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:advancedConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:1'
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldDependency:podDisruptionBudget.enabled:true'
+      - 'urn:alm:descriptor:label:en:Max Unavailable'
+      - 'urn:alm:descriptor:label:zh:最大不可用副本数'
+      - 'urn:alm:descriptor:description:en:Pods that may be down simultaneously during drain'
+      - 'urn:alm:descriptor:description:zh:驱逐期间允许同时下线的 Pod 数。保持 1 才能配合副本因子 3 做到不丢数据'
+
+  - path: networkPolicy.enabled
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:advancedConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:booleanSwitch'
+      - 'urn:alm:descriptor:com.tectonic.default:false'
+      - 'urn:alm:descriptor:label:en:NetworkPolicy'
+      - 'urn:alm:descriptor:label:zh:启用网络策略'
+      - 'urn:alm:descriptor:description:en:Controller port is always restricted to this release'
+      - 'urn:alm:descriptor:description:zh:开启后 controller 端口只放行本 release 的 Pod。broker 端口的放行范围由下一项决定'
+
+  - path: networkPolicy.allowExternalClients
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:advancedConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:booleanSwitch'
+      - 'urn:alm:descriptor:com.tectonic.default:true'
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldDependency:networkPolicy.enabled:true'
+      - 'urn:alm:descriptor:label:en:Allow External Clients'
+      - 'urn:alm:descriptor:label:zh:允许外部客户端访问 broker'
+      - 'urn:alm:descriptor:description:en:false restricts the broker port to this release and this namespace'
+      - 'urn:alm:descriptor:description:zh:开启则 broker 端口对所有来源开放；关闭则只允许本 release 与同命名空间的 Pod 访问。业务在别的命名空间时关掉会直接连不上'
+
+  - path: serviceAccount.create
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:advancedConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:booleanSwitch'
+      - 'urn:alm:descriptor:com.tectonic.default:false'
+      - 'urn:alm:descriptor:label:en:Create ServiceAccount'
+      - 'urn:alm:descriptor:label:zh:创建独立 ServiceAccount'
+      - 'urn:alm:descriptor:description:en:Disable to use the namespace default SA and inherit its pull secrets'
+      - 'urn:alm:descriptor:description:zh:关闭则使用命名空间 default SA，可直接继承其上已挂的镜像拉取凭证'
+
+  - path: terminationGracePeriodSeconds
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:advancedConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:60'
+      - 'urn:alm:descriptor:label:en:Termination Grace Period'
+      - 'urn:alm:descriptor:label:zh:优雅终止时间（秒）'
+      - 'urn:alm:descriptor:description:en:Seconds to wait before SIGKILL; Kafka needs time to flush and deregister'
+      - 'urn:alm:descriptor:description:zh:Kafka 收到 SIGTERM 后要做受控关闭（刷盘 + 注销），给 60 秒比较稳妥；磁盘慢的环境可加大'
+
+  - path: updateStrategy.type
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:advancedConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:select:RollingUpdate'
+      - 'urn:alm:descriptor:com.tectonic.ui:select:OnDelete'
+      - 'urn:alm:descriptor:com.tectonic.default:RollingUpdate'
+      - 'urn:alm:descriptor:label:en:Update Strategy'
+      - 'urn:alm:descriptor:label:zh:更新策略'
+      - 'urn:alm:descriptor:description:en:OnDelete is recommended for production upgrades'
+      - 'urn:alm:descriptor:description:zh:RollingUpdate = 自动滚动；OnDelete = 手工删 Pod 才更新。由于 Pod 管理策略为 Parallel，生产环境做版本升级建议改成 OnDelete 逐个观察'
+
+  - path: podManagementPolicy
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:advancedConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:select:Parallel'
+      - 'urn:alm:descriptor:com.tectonic.ui:select:OrderedReady'
+      - 'urn:alm:descriptor:com.tectonic.default:Parallel'
+      - 'urn:alm:descriptor:label:en:Pod Management Policy'
+      - 'urn:alm:descriptor:label:zh:Pod 管理策略'
+      - 'urn:alm:descriptor:description:en:Parallel is required for KRaft cold start; OrderedReady deadlocks'
+      - 'urn:alm:descriptor:description:zh:KRaft 冷启动必须用 Parallel —— 3 节点仲裁组在只有一个 Pod 起来时选不出 leader，OrderedReady 会让 0 号 Pod 永远等不到 Ready，集群建不起来。非必要不要改'
+
+  # ------------------------------ 卸载清理 ------------------------------
+  - path: cleanup.enabled
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:cleanupConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:booleanSwitch'
+      - 'urn:alm:descriptor:com.tectonic.default:true'
+      - 'urn:alm:descriptor:label:en:Auto Cleanup on Uninstall'
+      - 'urn:alm:descriptor:label:zh:卸载时自动清理'
+      - 'urn:alm:descriptor:description:en:post-delete hook deletes PVCs and the cluster-id Secret'
+      - 'urn:alm:descriptor:description:zh:卸载后由 post-delete Hook 自动清理全部 PVC 与 cluster-id Secret。关闭后 PVC 会永久残留，且旧 meta.properties 里的 cluster id 与 node.id 未必对得上，同名重装可能直接起不来'
+
+  - path: cleanup.waitTimeoutSeconds
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:cleanupConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:120'
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldDependency:cleanup.enabled:true'
+      - 'urn:alm:descriptor:label:en:Wait Pods Timeout'
+      - 'urn:alm:descriptor:label:zh:等待 Pod 退出超时（秒）'
+      - 'urn:alm:descriptor:description:en:Pods still terminating will block PVC deletion'
+      - 'urn:alm:descriptor:description:zh:Pod 未退干净时删 PVC 会卡在 Terminating，这里设置最长等待时间'
+
+  - path: cleanup.backoffLimit
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:cleanupConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:2'
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldDependency:cleanup.enabled:true'
+      - 'urn:alm:descriptor:label:en:Hook Backoff Limit'
+      - 'urn:alm:descriptor:label:zh:Hook 重试次数'
+      - 'urn:alm:descriptor:description:en:Retries for the cleanup job'
+      - 'urn:alm:descriptor:description:zh:清理 Job 失败后的重试次数'
+
+  - path: cleanup.ttlSecondsAfterFinished
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:cleanupConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:120'
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldDependency:cleanup.enabled:true'
+      - 'urn:alm:descriptor:label:en:Hook Job TTL'
+      - 'urn:alm:descriptor:label:zh:Hook Job 保留时长（秒）'
+      - 'urn:alm:descriptor:description:en:Keep the finished job for troubleshooting; 0 deletes immediately'
+      - 'urn:alm:descriptor:description:zh:清理 Job 完成后保留多久便于排障，0 表示立即删除'
+
+  - path: cleanup.resources
+    displayName: 'Cleanup Job Resource Requirements'
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:cleanupConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:resourceRequirements'
