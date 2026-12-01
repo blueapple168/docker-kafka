@@ -29,8 +29,8 @@
 <!-- IMAGE-TAGS:BEGIN -->
 | 镜像 tag | 变体 | Kafka 版本 | 平台 | Digest（前 16 位） | 构建完成（UTC） |
 | --- | --- | --- | --- | --- | --- |
-| `4.3.1-native-uos` | native | 4.3.1 | linux/amd64, linux/arm64 | `sha256:dfa5cceda94998f7` | 2026-11-08 08:07 |
-| `4.3.1-uos` | jvm | 4.3.1 | linux/amd64, linux/arm64 | `sha256:5be87d81e2817f0a` | 2026-11-08 07:58 |
+| `4.3.1-native-uos` | native | 4.3.1 | linux/amd64, linux/arm64 | `sha256:4e0f4708c586ac25` | 2026-12-01 12:23 |
+| `4.3.1-uos` | jvm | 4.3.1 | linux/amd64, linux/arm64 | `sha256:b5c1e462733f339c` | 2026-12-01 12:23 |
 <!-- IMAGE-TAGS:END -->
 
 > 上表由流水线在镜像发布成功后自动写入（见 [5.5 README 维护约定](#55-readme-维护约定)），请勿手工修改表格内容。
