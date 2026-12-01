@@ -134,7 +134,7 @@ docker exec -it kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhos
 
 | 触发方式 | 条件 |
 | --- | --- |
-| 定时（上游跟踪） | 每天 `01:17 UTC`（北京时间 `09:17`）探测 Apache Kafka **4.x 最新正式版**；该版本镜像尚未发布时自动构建，已发布则跳过 |
+| 定时（上游跟踪） | 每天 `01:17 UTC`（北京时间 `09:17`）探测 Apache Kafka 4.x，取**最近两个次版本线**各一个补丁版本（如 `4.4.x` 最新 + `4.3.x` 最后一个）；镜像尚未发布的版本才构建 |
 | 自动（代码变更） | push 到 `trunk`，且改动命中 `docker/jvm/**`、`docker/native/**`、`docker/launch`、`docker/jsa_launch`、`docker/server.properties`、`docker/common-scripts/**`、`docker/resources/**` 或本工作流文件 |
 | 手动 | `workflow_dispatch`，可覆盖 `kafka_version`、`kafka_url` 与 `image_tag` |
 
@@ -143,48 +143,61 @@ docker exec -it kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhos
 流水线结构（第一个 job 做版本决策，其余三个按 matrix 拆分，互不牵连）：
 
 ```
-resolve-version           build-and-publish (variant × platform)     merge-manifest      update-readme
-  探测上游 4.x 最新版  →    jvm    × amd64  →  ${tag}-amd64   ┐
-  校验 tgz + .asc      →    jvm    × arm64  →  ${tag}-arm64   ├→  合成 multi-arch  →   写入 README
-  判断是否需要构建      →    native × amd64  →  ${tag}-amd64   │      manifest          镜像清单
-                            native × arm64  →  ${tag}-arm64   ┘
+resolve-version              build-and-publish                        merge-manifest      update-readme
+  探测 4.x 最近 2 条线   →   版本 × variant × platform  (8 个 job)   →  逐版本合成      →   写入 README
+  逐版本校验 tgz + .asc  →   4.4.0 × jvm/native × amd64/arm64          multi-arch         镜像清单
+  逐版本判断是否构建      →   4.3.2 × jvm/native × amd64/arm64          manifest
 ```
 
-- `resolve-version` 判定「无需构建」时，后三个 job 全部跳过，整次运行只消耗约 1 分钟。
+- `resolve-version` 判定「全部版本都无需构建」时，后三个 job 全部跳过，整次运行只消耗约 1 分钟。
+- 默认一次运行最多 8 个构建 job（2 版本 × 2 变体 × 2 架构），彼此独立、互不 cancel。
 - arm64 使用原生 `ubuntu-24.04-arm` runner，不走 QEMU 模拟（QEMU 下 native-image 编译可达数小时）。
 - 每个 job 完成后执行 Trivy 扫描（CRITICAL/HIGH），报告作为 artifact 上传；`exit-code: 0`，即**扫描不阻断发布**，由人工审查。
 
 ### 5.2 上游版本自动跟踪
 
-Kafka 版本号不再是写死在 workflow 里的常量，而是由 `resolve-version` job 解析后传给下游三个 job，避免多处维护导致错配。
+Kafka 版本号不再是写死在 workflow 里的常量，而是由 `resolve-version` job 解析成**版本清单**后传给下游，避免多处维护导致错配。
+
+**取哪几个版本**
+
+默认取最近 `TRACK_MINOR_LINES`（默认 `2`）个**次版本线**各自的最高补丁版本。按当前上游目录，结果是：
+
+| 次版本线 | 取到的版本 | 说明 |
+| --- | --- | --- |
+| 4.4.x | `4.4.0` | 最新线 |
+| 4.3.x | `4.3.2` | 上一条线里最后一个补丁版本（`4.3.1` 不取） |
+
+上游一旦发布 `4.5.0`，构建集自动变成 `{4.5.x 最新, 4.4.x 最新}`，最老的一条线自然淘汰，无需改任何配置。把 `TRACK_MINOR_LINES` 改成 `1` 就只维护最新一条线，改成 `3` 则同时维护三条。
 
 **版本解析优先级**
 
 | 顺序 | 来源 | 说明 |
 | --- | --- | --- |
-| 1 | `workflow_dispatch` 的 `kafka_version` 输入 | 人工指定，优先级最高；适合内网或回溯构建 |
-| 2 | `https://downloads.apache.org/kafka/` 目录列表 | 只放当前受支持的**正式版**（RC 在 `dist.apache.org/repos/dist/dev`），因此 `href="4.x.y/"` 一定可用；取 `sort -V` 最大值 |
+| 1 | `workflow_dispatch` 的 `kafka_version` 输入 | 人工指定，优先级最高，**只构建该版本**；适合内网或回溯构建 |
+| 2 | `https://downloads.apache.org/kafka/` 目录列表 | 只放当前受支持的**正式版**（RC 在 `dist.apache.org/repos/dist/dev`），因此 `href="4.x.y/"` 一定可用；`sort -V -r` 倒序后按次版本线去重取前 N 条 |
 | 3 | 兜底常量 `FALLBACK_KAFKA_VERSION` | 仅当上游目录不可达时使用，防止网络抖动导致空版本号 |
 
 **只跟 4.x**：`TRACK_MAJOR: '4'` 是显式常量。上游若发布 5.0，本流水线仍停留在 4.x，需人工改这一个值才会跟进。
 
-**构建判定**（这就是「有新版本才构建」的落点）
+**构建判定**（「有新版本才构建」按版本逐条判断）
 
 | 触发事件 | 判定 |
 | --- | --- |
-| `schedule` | 查 ghcr 是否已有 `<ver>-uos` 与 `<ver>-native-uos`；**两者都在则跳过**，缺任一即构建 |
-| `push` / `workflow_dispatch` | 一律构建 —— 代码变更必须重新验证，手动触发本就是人要求构建 |
+| `schedule` | 逐版本查 ghcr 是否已有 `<ver>-uos` 与 `<ver>-native-uos`；**两者都在则该版本跳过**，缺任一即构建 |
+| `push` / `workflow_dispatch` | 全部重建 —— 代码变更必须重新验证，手动触发本就是人要求构建 |
 
-**构建前的前置校验**（失败即明确报错，不进入漫长的镜像构建）
+**构建前的前置校验**（逐版本执行，失败即明确报错，不进入漫长的镜像构建）
 
 - 版本号必须匹配 `^[0-9]+\.[0-9]+\.[0-9]+$`（它会被拼进 URL 与命令，防注入）。
 - tarball 文件名从版本目录页实时读取（Kafka 的 Scala 二进制版本号曾随大版本变化，写死会 404），取不到时按 `kafka_2.13-<ver>.tgz` 兜底。
 - `.tgz` 与 `.tgz.asc` 必须同时可下载（Dockerfile 会做 PGP 校验）；当前版本在 `downloads.apache.org`，历史版本会被搬到 `archive.apache.org`，两处依次探测。
+- 某个候选版本探测失败只跳过该版本并告警，不影响另一个版本；全部失败才判整次运行失败。
 
 **运维要点**
 
 - GitHub 的 `schedule` 在整点前后排队最严重，故取 `01:17 UTC`；实际触发可能延迟数分钟至数十分钟，属正常。
 - 公共仓库若连续 60 天无提交，GitHub 会自动停用定时工作流，需在 Actions 页面手动 Re-enable。
+- 每次运行的判定依据（每个版本、tarball 地址、是否构建）都写入该 run 的 Summary 表格。
 - 每次运行的判定依据（目标版本、版本来源、是否构建、缺失的 tag）都会写入该 run 的 Summary，便于回溯。
 - 上游新版本若因配置结构变化导致构建失败，流水线会红；此时用 `workflow_dispatch` 指定旧版本号可先恢复发布，再单独修适配。
 
@@ -222,22 +235,24 @@ docker buildx build \
 
 | 步骤 | 执行方 | 操作 |
 | --- | --- | --- |
-| 1 | 定时任务 | 从 `downloads.apache.org/kafka/` 取 4.x 最大版本号 |
-| 2 | 定时任务 | 校验 `.tgz` 与 `.tgz.asc` 可下载，解析真实 tarball 文件名 |
-| 3 | 定时任务 | 查 ghcr：`<ver>-uos` / `<ver>-native-uos` 是否已存在，两者都在则结束 |
-| 4 | 流水线 | 自动解析 Temurin 版本与 SHA256（从镜像目录页取版本、从 Adoptium API 取摘要，**无需维护 4 个 Secrets**） |
-| 5 | 流水线 | 构建 → 推送 → 合成多架构 manifest，产物 tag：`<ver>-uos` / `<ver>-native-uos` |
-| 6 | 流水线 | `update-readme` 更新镜像清单并提交（提交信息带 `[skip ci]`） |
+| 1 | 定时任务 | 从 `downloads.apache.org/kafka/` 取最近两个次版本线各自的最高补丁版本（如 `4.4.0` + `4.3.2`） |
+| 2 | 定时任务 | 逐版本校验 `.tgz` 与 `.tgz.asc` 可下载，解析真实 tarball 文件名 |
+| 3 | 定时任务 | 逐版本查 ghcr：`<ver>-uos` / `<ver>-native-uos` 是否都已存在，都在则该版本跳过 |
+| 4 | 流水线 | 对需要构建的版本，自动解析 Temurin 版本与 SHA256（从镜像目录页取版本、从 Adoptium API 取摘要，**无需维护 4 个 Secrets**） |
+| 5 | 流水线 | 逐版本 × 变体 × 架构构建 → 推送 → 合成多架构 manifest，产物 tag：`<ver>-uos` / `<ver>-native-uos` |
+| 6 | 流水线 | `update-readme` 一次性写入本次全部版本的清单并提交（提交信息带 `[skip ci]`） |
 
-**需要人工介入的三种情况**
+**需要人工介入的四种情况**
 
 | 情况 | 操作 |
 | --- | --- |
-| 想立即构建，不等定时任务 | Actions → 本工作流 → Run workflow，`kafka_version` 留空即取最新 4.x |
-| 指定某个版本（回溯 / 内网归档） | Run workflow，填 `kafka_version`（如 `4.3.1`）与可选 `kafka_url` |
+| 想立即构建，不等定时任务 | Actions → 本工作流 → Run workflow，`kafka_version` 留空即取当前两个次版本线 |
+| 全部镜像重建（Dockerfile 有改动，想手动跑一次） | Run workflow，`kafka_version` 留空；`push` 与手动触发一律全量重建，不做「已存在就跳过」判断 |
+| 指定某个版本（回溯 / 内网归档） | Run workflow，填 `kafka_version`（如 `4.3.1`）与可选 `kafka_url`，此时**只构建该版本** |
 | 上游新版本构建失败 | 先用 `workflow_dispatch` 指定旧版本恢复发布，再按报错修 `docker/` 下的适配代码 |
 
 > 主版本升级（4.x → 5.x）不会自动发生：需人工把 workflow 里的 `TRACK_MAJOR` 改成新主版本，并复核 Dockerfile 的 JDK/GraalVM 版本要求。
+> 同时维护的次版本线数量由 `TRACK_MINOR_LINES` 控制（默认 `2`），每条线占 4 个构建 job。
 
 ### 5.5 README 维护约定
 

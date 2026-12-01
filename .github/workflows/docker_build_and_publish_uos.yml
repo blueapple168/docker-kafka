@@ -25,13 +25,15 @@
 # 触发:
 #   1) push 到 trunk 分支 (本仓库主分支), 且 docker/jvm/** / docker/native/** / docker/server.properties
 #      / docker/common-scripts/** / docker/resources/** 或本 workflow 文件变更
-#   2) schedule 每日定时 (01:17 UTC / 09:17 CST): 探测上游 Kafka 4.x 最新正式版,
-#      仅当该版本的镜像尚未发布时才构建 —— 官方发版后镜像自动跟随, 无需人工干预
+#   2) schedule 每日定时 (01:17 UTC / 09:17 CST): 探测上游 Kafka 4.x, 取最近两个次版本线
+#      (如 4.4.x 的最新 + 4.3.x 的最后一个) 各一个补丁版本; 镜像尚未发布的才构建
+#      —— 官方发版后镜像自动跟随, 无需人工干预
 #   3) workflow_dispatch 手动触发 (可选指定 kafka_version / kafka_url / image_tag)
 #
-# Kafka 版本不再是写死的常量: 由 resolve-version job 统一解析后向下游传递。
+# Kafka 版本不再是写死的常量: 由 resolve-version job 统一解析成版本清单后向下游传递。
 #   优先级: workflow_dispatch 输入 > downloads.apache.org 目录列表 > 兜底常量
-#   定时触发时先查 ghcr 是否已有 <ver>-uos 与 <ver>-native-uos, 两者都在则跳过构建
+#   构建集 = 最近 TRACK_MINOR_LINES(默认 2) 个次版本线各自的最高补丁版本
+#   定时触发时逐版本查 ghcr, 两个变体镜像都在的版本跳过
 #
 # 仓库 Secrets (可选, 仅作兜底; jvm 变体使用, native 变体忽略):
 #   - JDK_TARBALL_SHA256_X86_64 / JDK_TARBALL_SHA256_AARCH64
@@ -90,8 +92,10 @@ jobs:
     permissions:
       contents: read
     outputs:
-      version: ${{ steps.resolve.outputs.version }}
-      url: ${{ steps.resolve.outputs.url }}
+      # 本次需要构建的版本 (JSON 数组, 如 ["4.4.0","4.3.2"]); 空数组表示无需构建
+      versions: ${{ steps.resolve.outputs.versions }}
+      # 版本 -> tarball 地址 的映射 (JSON 对象), 供构建 job 按版本查表
+      urls: ${{ steps.resolve.outputs.urls }}
       should_build: ${{ steps.resolve.outputs.should_build }}
       reason: ${{ steps.resolve.outputs.reason }}
     env:
@@ -99,9 +103,12 @@ jobs:
       FALLBACK_KAFKA_VERSION: '4.4.0'
       # 只跟踪这个主版本线。上游若发布 5.x, 本流水线仍停留在 4.x, 需人工改此值。
       TRACK_MAJOR: '4'
+      # 取最近几个"次版本线": 2 表示同时维护 4.4.x 与 4.3.x 各一个补丁版本。
+      # 上游一发 4.5.0, 构建集自动从 {4.4.x,4.3.x} 变为 {4.5.x,4.4.x}, 最老的一条线自然淘汰。
+      TRACK_MINOR_LINES: '2'
       IMAGE_REPO_PATH: 'blueapple168/kafka'
     steps:
-      - name: Resolve version, tarball URL and build decision
+      - name: Resolve versions, tarball URLs and build decision
         id: resolve
         # 用户输入经 env 传入而非直接插值进脚本: 避免 workflow_dispatch 的输入被当作 shell 代码执行
         env:
@@ -112,116 +119,151 @@ jobs:
           archive_base='https://archive.apache.org/dist/kafka'
           accept='application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json'
 
-          # ── 1) 版本号 ──────────────────────────────────────────
+          # ── 1) 候选版本 ────────────────────────────────────────
           # downloads.apache.org 只放当前受支持的正式版 (RC 在 dist.apache.org/repos/dist/dev),
           # 因此目录列表里出现的 X.Y.Z 一定是正式发布版, 不需要再过滤 -rc/-scala 之类后缀。
-          version="${INPUT_VERSION:-}"
-          origin='workflow_dispatch 输入'
-          if [ -z "${version}" ]; then
+          #
+          # 默认取最近 TRACK_MINOR_LINES 个次版本线 (4.4.x、4.3.x) 各自的最高补丁版本:
+          #   按版本号倒序 → 每条次版本线只保留第一个出现的 → 取前 N 条
+          # 手动指定 kafka_version 时只构建该版本, 不受此限制。
+          candidates=''
+          origin=''
+          if [ -n "${INPUT_VERSION:-}" ]; then
+            candidates="${INPUT_VERSION}"
+            origin='workflow_dispatch 输入'
+          else
             origin="${upstream_base}"
             listing=$(curl -fsSL --retry 3 --retry-delay 5 --max-time 60 "${upstream_base}/" || true)
-            version=$(printf '%s' "${listing}" \
-                      | grep -oE "href=\"${TRACK_MAJOR}\.[0-9]+\.[0-9]+/\"" \
-                      | sed -E 's/href="([^"]+)\/"/\1/' \
-                      | sort -V | tail -n1 || true)
-            if [ -z "${version}" ]; then
+            candidates=$(printf '%s' "${listing}" \
+                         | grep -oE "href=\"${TRACK_MAJOR}\.[0-9]+\.[0-9]+/\"" \
+                         | sed -E 's/href="([^"]+)\/"/\1/' \
+                         | sort -u | sort -V -r \
+                         | awk -F. '{ line = $1 "." $2; if (!(line in seen)) { seen[line] = 1; print } }' \
+                         | head -n "${TRACK_MINOR_LINES}" || true)
+            if [ -z "${candidates}" ]; then
               echo "::warning::无法从 ${upstream_base} 解析 ${TRACK_MAJOR}.x 正式版, 回退到兜底常量 ${FALLBACK_KAFKA_VERSION}"
-              version="${FALLBACK_KAFKA_VERSION}"
+              candidates="${FALLBACK_KAFKA_VERSION}"
               origin='兜底常量'
             fi
           fi
+          echo "候选版本: $(echo ${candidates}) (来源: ${origin})"
 
-          # 版本号会拼进 URL 与 shell 命令, 先做严格格式校验
-          if ! printf '%s' "${version}" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "::error::版本号格式非法: '${version}' (期望 X.Y.Z)"
-            exit 1
-          fi
-          echo "解析到版本: ${version} (来源: ${origin})"
-
-          # ── 2) tarball 文件名 ──────────────────────────────────
-          # 从版本目录页读取真实文件名: Kafka 的 Scala 二进制版本号 (2.13) 随大版本变化过,
-          # 写死会在跨大版本时 404。取不到时按当前约定 (kafka_2.13-<ver>.tgz) 兜底。
-          page=$(curl -fsSL --retry 3 --retry-delay 5 --max-time 60 "${upstream_base}/${version}/" || true)
-          tarball=$(printf '%s' "${page}" \
-                    | grep -oE "kafka_[0-9]+\.[0-9]+-${version//./\\.}\.tgz" \
-                    | sort -u | head -n1 || true)
-          if [ -z "${tarball}" ]; then
-            tarball="kafka_2.13-${version}.tgz"
-            echo "::notice::目录页未列出 tarball, 按约定使用 ${tarball}"
-          fi
-
-          # ── 3) 下载地址 ────────────────────────────────────────
-          # 当前版本在 downloads, 历史版本会被搬到 archive; 两处都探测。
+          # ── 2) 逐版本校验 tarball 与签名 ────────────────────────
+          # tarball 文件名从版本目录页实时读取: Kafka 的 Scala 二进制版本号 (2.13) 随大版本变化过,
+          # 写死会在跨大版本时 404; 取不到时按当前约定 (kafka_2.13-<ver>.tgz) 兜底。
           # Dockerfile 除 .tgz 外还会下载 .tgz.asc 做 PGP 校验, 因此两者都必须 200。
-          url=''
-          for base in "${upstream_base}" "${archive_base}"; do
-            candidate="${base}/${version}/${tarball}"
-            code=$(curl -sIL --retry 2 --max-time 60 -o /dev/null -w '%{http_code}' "${candidate}" || true)
-            asc=$(curl -sIL --retry 2 --max-time 60 -o /dev/null -w '%{http_code}' "${candidate}.asc" || true)
-            echo "探测 ${candidate} -> tgz=${code} asc=${asc}"
-            if [ "${code}" = '200' ] && [ "${asc}" = '200' ]; then
-              url="${candidate}"
-              break
+          versions_json='[]'
+          urls_json='{}'
+          for version in ${candidates}; do
+            # 版本号会拼进 URL 与 shell 命令, 先做严格格式校验
+            if ! printf '%s' "${version}" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+              echo "::error::版本号格式非法: '${version}' (期望 X.Y.Z)"
+              exit 1
             fi
+
+            page=$(curl -fsSL --retry 3 --retry-delay 5 --max-time 60 "${upstream_base}/${version}/" || true)
+            tarball=$(printf '%s' "${page}" \
+                      | grep -oE "kafka_[0-9]+\.[0-9]+-${version//./\\.}\.tgz" \
+                      | sort -u | head -n1 || true)
+            [ -n "${tarball}" ] || tarball="kafka_2.13-${version}.tgz"
+
+            url=''
+            for base in "${upstream_base}" "${archive_base}"; do
+              candidate="${base}/${version}/${tarball}"
+              code=$(curl -sIL --retry 2 --max-time 60 -o /dev/null -w '%{http_code}' "${candidate}" || true)
+              asc=$(curl -sIL --retry 2 --max-time 60 -o /dev/null -w '%{http_code}' "${candidate}.asc" || true)
+              echo "${version}: 探测 ${candidate} -> tgz=${code} asc=${asc}"
+              if [ "${code}" = '200' ] && [ "${asc}" = '200' ]; then
+                url="${candidate}"
+                break
+              fi
+            done
+            if [ -z "${url}" ]; then
+              echo "::warning::${version} 的 tarball 或签名在 downloads / archive 上均不可下载, 跳过该版本"
+              continue
+            fi
+
+            versions_json=$(jq -c --arg v "${version}" '. + [$v]' <<< "${versions_json}")
+            urls_json=$(jq -c --arg v "${version}" --arg u "${url}" '. + {($v): $u}' <<< "${urls_json}")
           done
-          if [ -z "${url}" ]; then
-            echo "::error::${version} 的 tarball 或签名在 downloads / archive 上均不可下载"
-            echo "::error::期望存在 ${tarball} 与 ${tarball}.asc; 请检查上游是否已撤销该版本"
+
+          if [ "$(jq 'length' <<< "${versions_json}")" = '0' ]; then
+            echo "::error::没有任何可用的 Kafka 版本 (候选: $(echo ${candidates}))"
             exit 1
           fi
-          echo "tarball: ${url}"
 
-          # ── 4) 是否需要构建 ────────────────────────────────────
-          # 定时触发: 两个变体镜像都已存在则跳过 (这就是"有新版本才构建"的判定点)。
-          # push / 手动触发: 一律构建 —— 代码变更必须重新验证, 手动触发本就是人要求构建。
+          # ── 3) 逐版本判定是否需要构建 ──────────────────────────
+          # 定时触发: 该版本的两个变体镜像都已存在则跳过 (这就是"有新版本才构建"的落点)。
+          # push / 手动触发: 全部重建 —— 代码变更必须重新验证, 手动触发本就是人要求构建。
           event="${GITHUB_EVENT_NAME}"
-          should_build='true'
-          reason='非定时触发 (代码变更或手动触发), 始终构建'
+          build_json="${versions_json}"
+          skipped=''
           if [ "${event}" = 'schedule' ]; then
             token=$(curl -fsSL --retry 3 --max-time 30 \
                       "https://ghcr.io/token?scope=repository:${IMAGE_REPO_PATH}:pull&service=ghcr.io" \
                     | jq -r '.token // empty' || true)
             if [ -z "${token}" ]; then
-              # 探测不了就保守构建, 宁可多跑一次也不能漏掉上游新版本
+              # 探测不了就保守全量构建, 宁可多跑也不能漏掉上游新版本
               echo "::warning::无法获取 ghcr 匿名 token, 无法判断镜像是否已存在, 按需构建处理"
-              reason='registry 不可读, 保守构建'
             else
-              missing=''
-              for suffix in uos native-uos; do
-                tag="${version}-${suffix}"
-                code=$(curl -s --retry 2 --max-time 30 -o /dev/null -w '%{http_code}' \
-                         -H "Authorization: Bearer ${token}" -H "Accept: ${accept}" \
-                         "https://ghcr.io/v2/${IMAGE_REPO_PATH}/manifests/${tag}" || true)
-                echo "ghcr ${IMAGE_REPO_PATH}:${tag} -> HTTP ${code}"
-                [ "${code}" = '200' ] || missing="${missing} ${tag}"
+              build_json='[]'
+              for version in $(jq -r '.[]' <<< "${versions_json}"); do
+                missing=''
+                for suffix in uos native-uos; do
+                  tag="${version}-${suffix}"
+                  code=$(curl -s --retry 2 --max-time 30 -o /dev/null -w '%{http_code}' \
+                           -H "Authorization: Bearer ${token}" -H "Accept: ${accept}" \
+                           "https://ghcr.io/v2/${IMAGE_REPO_PATH}/manifests/${tag}" || true)
+                  echo "ghcr ${IMAGE_REPO_PATH}:${tag} -> HTTP ${code}"
+                  [ "${code}" = '200' ] || missing="${missing} ${tag}"
+                done
+                if [ -z "${missing}" ]; then
+                  skipped="${skipped} ${version}"
+                else
+                  build_json=$(jq -c --arg v "${version}" '. + [$v]' <<< "${build_json}")
+                  echo "::notice::${version} 需要构建, 缺失镜像:${missing}"
+                fi
               done
-              if [ -z "${missing}" ]; then
-                should_build='false'
-                reason="${version} 的 jvm / native 镜像均已发布, 无需重建"
-              else
-                reason="镜像缺失:${missing}"
-              fi
+              [ -z "${skipped}" ] || echo "::notice::镜像已存在, 跳过:${skipped}"
             fi
           fi
 
+          should_build='true'
+          [ "$(jq 'length' <<< "${build_json}")" != '0' ] || should_build='false'
+
+          build_list=$(jq -r 'join(" ")' <<< "${build_json}")
+          if [ "${event}" = 'schedule' ]; then
+            reason="构建: ${build_list:-无}; 已发布跳过:${skipped:- 无}"
+          else
+            reason="非定时触发 (代码变更或手动触发), 全部重建: ${build_list:-无}"
+          fi
+
           {
-            echo "version=${version}"
-            echo "url=${url}"
+            echo "versions=${build_json}"
+            echo "urls=${urls_json}"
             echo "should_build=${should_build}"
             echo "reason=${reason}"
           } >> "$GITHUB_OUTPUT"
 
-          echo "::notice::版本 ${version} | 构建=${should_build} | ${reason}"
+          echo "::notice::构建=${should_build} | ${reason}"
           {
             echo "### 上游版本跟踪"
-            echo "| 项 | 值 |"
-            echo "| --- | --- |"
-            echo "| 触发事件 | ${event} |"
-            echo "| 目标版本 | ${version} |"
-            echo "| 版本来源 | ${origin} |"
-            echo "| tarball | \`${url}\` |"
-            echo "| 是否构建 | ${should_build} |"
-            echo "| 判定依据 | ${reason} |"
+            echo "| 版本 | tarball | 本次构建 |"
+            echo "| --- | --- | --- |"
+            for version in $(jq -r '.[]' <<< "${versions_json}"); do
+              url=$(jq -r --arg v "${version}" '.[$v]' <<< "${urls_json}")
+              if jq -e --arg v "${version}" 'index($v)' <<< "${build_json}" >/dev/null 2>&1; then
+                mark='是'
+              else
+                mark='否（镜像已存在）'
+              fi
+              echo "| ${version} | \`${url}\` | ${mark} |"
+            done
+            echo ""
+            echo "- 触发事件: \`${event}\`"
+            echo "- 版本来源: ${origin}"
+            echo "- 取最近次版本线数: ${TRACK_MINOR_LINES}"
+            echo "- 判定: ${reason}"
           } >> "$GITHUB_STEP_SUMMARY"
 
   build-and-publish:
@@ -233,10 +275,14 @@ jobs:
     # repository_id 是数字 ID, 改名不变, 更稳。
     #
     # 另需 resolve-version 判定需要构建: 定时触发且镜像已存在时整条流水线只跑探测 job。
+    # 双重守卫: should_build 是语义开关, versions != '[]' 是针对动态 matrix 的空数组守卫
+    # (空数组传给 fromJson 会让 job 报 "Matrix vector does not contain any values";
+    #  有 if 且判定为假时是"跳过", 不会报错)。
     needs: resolve-version
     if: |
       github.repository_id == '1412943752'
       && needs.resolve-version.outputs.should_build == 'true'
+      && needs.resolve-version.outputs.versions != '[]'
     # 按目标平台选择 runner 架构:
     #   amd64 -> ubuntu-latest (x64)     原生构建
     #   arm64 -> ubuntu-24.04-arm (arm64) 原生构建
@@ -255,6 +301,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # 版本维度由 resolve-version 动态给出 (默认最近 2 个次版本线各一个补丁版本)
+        kafka_version: ${{ fromJson(needs.resolve-version.outputs.versions) }}
         # variant 决定: Dockerfile 路径、默认 tag 后缀、是否校验 Temurin SHA256 secrets
         variant: [jvm, native]
         # platform 作为独立维度: amd64 与 arm64 拆成不同 job,互不拖累。
@@ -267,17 +315,16 @@ jobs:
           - platform: linux/arm64
             runner: ubuntu-24.04-arm
     concurrency:
-      # 不同 variant × platform 独立,避免互相 cancel
-      group: docker-publish-uos-${{ matrix.variant }}-${{ matrix.platform }}-${{ github.ref }}
+      # 不同 版本 × variant × platform 独立,避免互相 cancel
+      group: docker-publish-uos-${{ matrix.kafka_version }}-${{ matrix.variant }}-${{ matrix.platform }}-${{ github.ref }}
       cancel-in-progress: true
     # 显式超时, 避免 job 卡死时被 GitHub 6h 上限静默 cancel(状态一直挂在 in_progress)。
     # 原生 runner 下 native 变体约 20-30min, 给足余量到 150min;
     # 超时即明确 failure, 比"永远 in_progress"更利于排查。
     timeout-minutes: 150
     env:
-      # 版本号由 resolve-version 统一解析 (上游最新 4.x / 手动指定),
-      # 本 job 与 merge-manifest、update-readme 共用同一个值, 不会错配。
-      KAFKA_VERSION: ${{ needs.resolve-version.outputs.version }}
+      # 本 job 的 Kafka 版本来自 matrix (由 resolve-version 解析出的版本清单展开)
+      KAFKA_VERSION: ${{ matrix.kafka_version }}
       # Temurin tarball 镜像根, 与 docker/jvm/Dockerfile-uos 的 ARG JAVA_MIRROR_BASE_URL 保持同一来源
       JAVA_MIRROR_BASE_URL: 'https://mirrors.tuna.tsinghua.edu.cn/Adoptium/25'
     steps:
@@ -309,12 +356,16 @@ jobs:
         id: kafka-url
         env:
           INPUT_KAFKA_URL: ${{ github.event.inputs.kafka_url }}
-          RESOLVED_URL: ${{ needs.resolve-version.outputs.url }}
+          RESOLVED_URLS: ${{ needs.resolve-version.outputs.urls }}
         run: |
-          # 手动输入优先 (允许指向内网镜像站), 否则用 resolve-version 已校验过的官方地址
+          # 手动输入优先 (允许指向内网镜像站), 否则按当前 matrix 版本从解析结果里查表
           kafka_url="${INPUT_KAFKA_URL:-}"
           if [ -z "$kafka_url" ]; then
-            kafka_url="${RESOLVED_URL}"
+            kafka_url=$(printf '%s' "${RESOLVED_URLS}" | jq -r --arg v "${KAFKA_VERSION}" '.[$v] // empty')
+          fi
+          if [ -z "$kafka_url" ]; then
+            echo "::error::版本 ${KAFKA_VERSION} 没有可用的 tarball 地址 (resolve-version 未产出)"
+            exit 1
           fi
           echo "url=$kafka_url" >> "$GITHUB_OUTPUT"
           echo "kafka_url=$kafka_url (version=${KAFKA_VERSION})"
@@ -552,6 +603,7 @@ jobs:
       always()
       && github.repository_id == '1412943752'
       && needs.resolve-version.outputs.should_build == 'true'
+      && needs.resolve-version.outputs.versions != '[]'
     needs: [resolve-version, build-and-publish]
     runs-on: ubuntu-latest
     permissions:
@@ -560,9 +612,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        kafka_version: ${{ fromJson(needs.resolve-version.outputs.versions) }}
         variant: [jvm, native]
     env:
-      KAFKA_VERSION: ${{ needs.resolve-version.outputs.version }}
+      KAFKA_VERSION: ${{ matrix.kafka_version }}
     steps:
       - name: Resolve image tag
         id: image-tag
@@ -644,7 +697,8 @@ jobs:
     permissions:
       contents: write
     env:
-      KAFKA_VERSION: ${{ needs.resolve-version.outputs.version }}
+      # 本次构建的版本清单 (JSON 数组), 下面逐个版本采集镜像元数据
+      VERSIONS: ${{ needs.resolve-version.outputs.versions }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -674,44 +728,49 @@ jobs:
 
           built_at=$(date -u +'%Y-%m-%d %H:%M')
           rows='[]'
-          for variant in jvm native; do
-            if [ "${variant}" = 'native' ]; then
-              tag="${KAFKA_VERSION}-native-uos"
-            else
-              tag="${KAFKA_VERSION}-uos"
-            fi
+          # 逐个版本 × 变体采集; 单次运行可能同时发布多个版本 (默认最近两个次版本线)
+          for kafka_version in $(printf '%s' "${VERSIONS}" | jq -r '.[]'); do
+            for variant in jvm native; do
+              if [ "${variant}" = 'native' ]; then
+                tag="${kafka_version}-native-uos"
+              else
+                tag="${kafka_version}-uos"
+              fi
 
-            body=$(curl -fsSL --retry 3 --max-time 30 \
-                     -H "Authorization: Bearer ${token}" -H "Accept: ${accept}" \
-                     "https://${registry}/v2/${repo_path}/manifests/${tag}" || true)
-            digest=$(curl -fsSLI --retry 3 --max-time 30 \
+              body=$(curl -fsSL --retry 3 --max-time 30 \
                        -H "Authorization: Bearer ${token}" -H "Accept: ${accept}" \
-                       "https://${registry}/v2/${repo_path}/manifests/${tag}" 2>/dev/null \
-                     | tr -d '\r' \
-                     | awk -F': ' 'tolower($1)=="docker-content-digest"{print $2}' | tail -n1 || true)
+                       "https://${registry}/v2/${repo_path}/manifests/${tag}" || true)
+              digest=$(curl -fsSLI --retry 3 --max-time 30 \
+                         -H "Authorization: Bearer ${token}" -H "Accept: ${accept}" \
+                         "https://${registry}/v2/${repo_path}/manifests/${tag}" 2>/dev/null \
+                       | tr -d '\r' \
+                       | awk -F': ' 'tolower($1)=="docker-content-digest"{print $2}' | tail -n1 || true)
 
-            if [ -z "${body}" ] || [ -z "${digest}" ]; then
-              echo "::warning::${registry}/${repo_path}:${tag} 不可读 (可能该平台构建未完成), 跳过 README 记录"
-              continue
-            fi
+              if [ -z "${body}" ] || [ -z "${digest}" ]; then
+                echo "::warning::${registry}/${repo_path}:${tag} 不可读 (可能该平台构建未完成), 跳过 README 记录"
+                continue
+              fi
 
-            platforms=$(printf '%s' "${body}" \
-              | jq -r '[.manifests[]?.platform.architecture // empty]
-                       | map(select(. == "amd64" or . == "arm64"))
-                       | map("linux/" + .) | unique | join(", ")')
+              platforms=$(printf '%s' "${body}" \
+                | jq -r '[.manifests[]?.platform.architecture // empty]
+                         | map(select(. == "amd64" or . == "arm64"))
+                         | map("linux/" + .) | unique | join(", ")')
 
-            echo "::notice::${tag} digest=${digest} platforms=${platforms:-<none>}"
-            rows=$(jq -c \
-              --arg tag "${tag}" \
-              --arg variant "${variant}" \
-              --arg platforms "${platforms:-linux/amd64, linux/arm64}" \
-              --arg digest "${digest}" \
-              --arg built "${built_at}" \
-              '. + [{tag: $tag, variant: $variant, platforms: $platforms, digest: $digest, built_at: $built}]' \
-              <<< "${rows}")
+              echo "::notice::${tag} digest=${digest} platforms=${platforms:-<none>}"
+              rows=$(jq -c \
+                --arg tag "${tag}" \
+                --arg variant "${variant}" \
+                --arg platforms "${platforms:-linux/amd64, linux/arm64}" \
+                --arg digest "${digest}" \
+                --arg built "${built_at}" \
+                '. + [{tag: $tag, variant: $variant, platforms: $platforms, digest: $digest, built_at: $built}]' \
+                <<< "${rows}")
+            done
           done
 
-          jq -n --arg ver "${KAFKA_VERSION}" --argjson rows "${rows}" \
+          versions_label=$(printf '%s' "${VERSIONS}" | jq -r 'join(" ")')
+          echo "label=${versions_label}" >> "$GITHUB_OUTPUT"
+          jq -n --arg ver "${versions_label}" --argjson rows "${rows}" \
             '{kafka_version: $ver, rows: $rows}' > image-rows.json
           cat image-rows.json
           {
@@ -725,6 +784,8 @@ jobs:
         run: python3 .github/scripts/update-readme.py --data image-rows.json
 
       - name: Commit and push README
+        env:
+          VERSIONS_LABEL: ${{ steps.collect.outputs.label }}
         run: |
           set -euo pipefail
           rm -f image-rows.json
@@ -737,7 +798,7 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add README.md
-          git commit -m "docs(readme): 更新 ${KAFKA_VERSION} 镜像清单 [skip ci]"
+          git commit -m "docs(readme): 更新 ${VERSIONS_LABEL} 镜像清单 [skip ci]"
 
           # 并发场景下 trunk 可能已前进, 失败后 rebase 重试一次
           if git push; then
