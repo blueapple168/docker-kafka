@@ -224,14 +224,164 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
   监听器字符串
 --------------------------------------------------------------------------- */}}
 {{- define "kafka.brokerListeners" -}}
-{{- $out := printf "PLAINTEXT://:%d" (int .Values.kafka.brokerPort) -}}
+{{- $p := include "kafka.protocol" . -}}
+{{- $out := printf "%s://:%d" $p (int .Values.kafka.brokerPort) -}}
 {{- if include "kafka.isCombined" . -}}
-{{- $out = printf "PLAINTEXT://:%d,CONTROLLER://:%d" (int .Values.kafka.brokerPort) (int .Values.kafka.controllerPort) -}}
+{{- $out = printf "%s://:%d,CONTROLLER://:%d" $p (int .Values.kafka.brokerPort) (int .Values.kafka.controllerPort) -}}
 {{- end -}}
 {{- if .Values.broker.external.enabled -}}
 {{- $out = printf "%s,EXTERNAL://:%d" $out (int .Values.kafka.externalPort) -}}
 {{- end -}}
 {{- $out -}}
+{{- end -}}
+
+{{/* ---------------------------------------------------------------------------
+  安全协议
+
+  auth.protocol 同时决定「监听器名字」和「安全协议」——
+  官方镜像的 configure 脚本靠 advertised.listeners 里的字符串做判断
+  （含 "SSL://" 走证书分支，匹配 SASL_.*:// 走 JAAS 分支），
+  所以监听器名字必须就叫 PLAINTEXT / SASL_PLAINTEXT / SSL / SASL_SSL，
+  不能自创名字（自创会让镜像跳过证书与 JAAS 的必填校验）。
+--------------------------------------------------------------------------- */}}
+{{- define "kafka.protocol" -}}
+{{- $p := toString .Values.auth.protocol | upper -}}
+{{- if not (has $p (list "PLAINTEXT" "SASL_PLAINTEXT" "SSL" "SASL_SSL")) -}}
+{{- $p = "PLAINTEXT" -}}
+{{- end -}}
+{{- $p -}}
+{{- end -}}
+
+{{/* "true" / "" —— 便于直接当布尔用 */}}
+{{- define "kafka.isSasl" -}}
+{{- if hasPrefix "SASL_" (include "kafka.protocol" .) -}}true{{- end -}}
+{{- end -}}
+
+{{- define "kafka.isTls" -}}
+{{- if hasSuffix "SSL" (include "kafka.protocol" .) -}}true{{- end -}}
+{{- end -}}
+
+{{/* SASL 机制归一化：只认三种，拼错一律回落 SCRAM-SHA-512 并由 _validate 报错 */}}
+{{- define "kafka.saslMechanism" -}}
+{{- $m := upper (toString .Values.auth.sasl.mechanism) -}}
+{{- if not (has $m (list "PLAIN" "SCRAM-SHA-256" "SCRAM-SHA-512")) -}}
+{{- $m = "SCRAM-SHA-512" -}}
+{{- end -}}
+{{- $m -}}
+{{- end -}}
+
+{{/*
+  是否需要注入 SCRAM 引导参数
+  PLAIN 的用户就写在 JAAS 里，不需要往元数据里种；SCRAM 必须种。
+*/}}
+{{- define "kafka.needsScramBootstrap" -}}
+{{- if and (include "kafka.isSasl" .) (ne (include "kafka.saslMechanism" .) "PLAIN") -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+  super.users
+  inter-broker 账号必须在内 —— 否则开了 ACL 之后 broker 自己都读写不了集群元数据。
+  格式是分号分隔的 "User:name"，Kafka 不接受逗号。
+*/}}
+{{- define "kafka.superUsers" -}}
+{{- $list := list -}}
+{{- $ib := toString .Values.auth.sasl.interBrokerUsername -}}
+{{- if $ib -}}
+{{- $list = append $list (printf "User:%s" $ib) -}}
+{{- end -}}
+{{- range $u := .Values.auth.sasl.users -}}
+{{- if $u.superUser -}}
+{{- $list = append $list (printf "User:%s" (toString $u.username)) -}}
+{{- end -}}
+{{- end -}}
+{{- range $s := (default list .Values.auth.authorization.superUsers) -}}
+{{- $list = append $list (printf "User:%s" (toString $s)) -}}
+{{- end -}}
+{{- join ";" (uniq $list) -}}
+{{- end -}}
+
+{{/* 监听器名字与安全协议映射：留空则按 auth.protocol 派生 */}}
+{{- define "kafka.listenerProtocolMap" -}}
+{{- if .Values.kafka.listenerSecurityProtocolMap -}}
+{{- .Values.kafka.listenerSecurityProtocolMap -}}
+{{- else -}}
+{{- $p := include "kafka.protocol" . -}}
+{{- printf "CONTROLLER:PLAINTEXT,%s:%s,EXTERNAL:%s" $p $p $p -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "kafka.interBrokerListenerName" -}}
+{{- if .Values.kafka.interBrokerListenerName -}}
+{{- .Values.kafka.interBrokerListenerName -}}
+{{- else -}}
+{{- include "kafka.protocol" . -}}
+{{- end -}}
+{{- end -}}
+
+{{/* ---------------------------------------------------------------------------
+  认证相关资源名
+--------------------------------------------------------------------------- */}}
+{{- define "kafka.authSecretName" -}}
+{{- if .Values.auth.existingSecret -}}
+{{- .Values.auth.existingSecret -}}
+{{- else -}}
+{{- printf "%s-auth" (include "kafka.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "kafka.tlsCaSecretName" -}}
+{{- printf "%s-tls-ca" (include "kafka.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{/* 入参：dict "ctx" $ "role" "broker|controller" */}}
+{{- define "kafka.tlsSecretName" -}}
+{{- if .ctx.Values.tls.existingSecret -}}
+{{- .ctx.Values.tls.existingSecret -}}
+{{- else -}}
+{{- printf "%s-tls-%s" (include "kafka.fullname" .ctx) .role | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+{{- end -}}
+
+{{/* ---------------------------------------------------------------------------
+  TLS 证书参数
+
+  certSource=auto      → chart 用 Helm 内置的 genCA/genSignedCert 生成 PEM 证书，
+                         每个 Pod 一份独立私钥，挂到 /etc/kafka/secrets 下。
+                         PEM 类型不需要 keytool，native 变体同样可用。
+  certSource=existing  → 用户自备 Secret，文件名/类型全部按 values 指定，
+                         默认值沿用官方镜像的 JKS 约定。
+--------------------------------------------------------------------------- */}}
+{{- define "kafka.tlsAuto" -}}
+{{- if ne (toString .Values.tls.certSource) "existing" -}}true{{- end -}}
+{{- end -}}
+
+{{- /* auto 模式最终交给 broker 的是初始化容器转出来的 PKCS12，不是 PEM */ -}}
+{{- define "kafka.tlsKeystoreType" -}}
+{{- if include "kafka.tlsAuto" . -}}PKCS12{{- else -}}{{ .Values.tls.keystoreType }}{{- end -}}
+{{- end -}}
+
+{{- define "kafka.tlsTruststoreType" -}}
+{{- if include "kafka.tlsAuto" . -}}PKCS12{{- else -}}{{ .Values.tls.truststoreType }}{{- end -}}
+{{- end -}}
+
+{{- define "kafka.tlsKeystoreFilename" -}}
+{{- if include "kafka.tlsAuto" . -}}keystore.p12{{- else -}}{{ .Values.tls.keystoreFilename }}{{- end -}}
+{{- end -}}
+
+{{- define "kafka.tlsTruststoreFilename" -}}
+{{- if include "kafka.tlsAuto" . -}}truststore.p12{{- else -}}{{ .Values.tls.truststoreFilename }}{{- end -}}
+{{- end -}}
+
+{{- define "kafka.tlsKeyCredentialsFile" -}}
+{{- if include "kafka.tlsAuto" . -}}keystore.creds{{- else -}}{{ .Values.tls.keyCredentialsFile }}{{- end -}}
+{{- end -}}
+
+{{- define "kafka.tlsKeystoreCredentialsFile" -}}
+{{- if include "kafka.tlsAuto" . -}}keystore.creds{{- else -}}{{ .Values.tls.keystoreCredentialsFile }}{{- end -}}
+{{- end -}}
+
+{{- define "kafka.tlsTruststoreCredentialsFile" -}}
+{{- if include "kafka.tlsAuto" . -}}truststore.creds{{- else -}}{{ .Values.tls.truststoreCredentialsFile }}{{- end -}}
 {{- end -}}
 
 {{/* ---------------------------------------------------------------------------
@@ -331,5 +481,147 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- printf "%s（自动探测）" $sc -}}
 {{- else -}}
 {{- "未指定（集群无 StorageClass 或 helm template 离线渲染）" -}}
+{{- end -}}
+{{- end -}}
+
+{{/* ===========================================================================
+  认证与加密：broker 侧的环境变量 / 卷 / 挂载 / 初始化容器
+
+  只有 broker 需要这些。controller 的 CONTROLLER 监听器固定 PLAINTEXT，
+  既不需要 keystore 也不需要 JAAS —— 它只走集群内网，且被 NetworkPolicy
+  限制在本 release 内。
+
+  这里统一用 list + append + join 拼 YAML 片段，而不是写一大段模板再 nindent：
+  片段首行必须正好是 "- name:"，否则调用方 nindent 出来的缩进会错位。
+=========================================================================== */}}
+{{- define "kafka.brokerSecurityEnv" -}}
+{{- $lines := list -}}
+{{- if include "kafka.isSasl" . -}}
+{{- $m := include "kafka.saslMechanism" . -}}
+{{- $lines = append $lines (printf "- name: KAFKA_SASL_ENABLED_MECHANISMS\n  value: %s" $m) -}}
+{{- $lines = append $lines (printf "- name: KAFKA_SASL_MECHANISM_INTER_BROKER_PROTOCOL\n  value: %s" $m) -}}
+{{- /* KAFKA_OPTS 在镜像的排除表里，不会变成 server.properties；SASL 必须走全局 JAAS 文件 */ -}}
+{{- $lines = append $lines "- name: KAFKA_OPTS\n  value: \"-Djava.security.auth.login.config=/etc/kafka/secrets/broker_jaas.conf\"" -}}
+{{- if .Values.auth.authorization.enabled -}}
+{{- $lines = append $lines "- name: KAFKA_AUTHORIZER_CLASS_NAME\n  value: org.apache.kafka.metadata.authorizer.StandardAuthorizer" -}}
+{{- $lines = append $lines (printf "- name: KAFKA_SUPER_USERS\n  value: %q" (include "kafka.superUsers" .)) -}}
+{{- $lines = append $lines "- name: KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND\n  value: \"false\"" -}}
+{{- end -}}
+{{- end -}}
+{{- if include "kafka.isTls" . -}}
+{{- $tlsSecret := include "kafka.tlsSecretName" (dict "ctx" . "role" "broker") -}}
+{{- $lines = append $lines (printf "- name: KAFKA_SSL_KEYSTORE_TYPE\n  value: %s" (include "kafka.tlsKeystoreType" .)) -}}
+{{- $lines = append $lines (printf "- name: KAFKA_SSL_KEYSTORE_FILENAME\n  value: %s" (include "kafka.tlsKeystoreFilename" .)) -}}
+{{- $lines = append $lines (printf "- name: KAFKA_SSL_KEYSTORE_CREDENTIALS\n  value: %s" (include "kafka.tlsKeystoreCredentialsFile" .)) -}}
+{{- $lines = append $lines (printf "- name: KAFKA_SSL_KEY_CREDENTIALS\n  value: %s" (include "kafka.tlsKeyCredentialsFile" .)) -}}
+{{- $lines = append $lines (printf "- name: KAFKA_SSL_CLIENT_AUTH\n  value: %s" (toString .Values.tls.clientAuth)) -}}
+{{- $lines = append $lines (printf "- name: KAFKA_SSL_ENDPOINT_IDENTIFICATION_ALGORITHM\n  value: %q" (toString .Values.tls.endpointIdentificationAlgorithm)) -}}
+{{- /*
+    信任库必须无条件配置，哪怕 clientAuth=none。
+    clientAuth 只管「要不要校验客户端证书」，而 broker 之间互连时自己也是客户端，
+    仍然要校验对端的服务端证书；不配信任库就会去翻 JVM 自带的 cacerts，
+    自签 CA 不在里面，握手直接失败。
+    镜像的 configure 脚本只在 clientAuth 为 requested/required 时才导出
+    KAFKA_SSL_TRUSTSTORE_LOCATION/PASSWORD，所以这里自己补上；
+    两个分支取值完全一致，重复设置不会打架。
+*/ -}}
+{{- $lines = append $lines (printf "- name: KAFKA_SSL_TRUSTSTORE_TYPE\n  value: %s" (include "kafka.tlsTruststoreType" .)) -}}
+{{- $lines = append $lines (printf "- name: KAFKA_SSL_TRUSTSTORE_LOCATION\n  value: /etc/kafka/secrets/%s" (include "kafka.tlsTruststoreFilename" .)) -}}
+{{- $lines = append $lines (printf "- name: KAFKA_SSL_TRUSTSTORE_PASSWORD\n  valueFrom:\n    secretKeyRef:\n      name: %s\n      key: %s" $tlsSecret (include "kafka.tlsTruststoreCredentialsFile" .)) -}}
+{{- end -}}
+{{- join "\n" $lines -}}
+{{- end -}}
+
+{{- define "kafka.brokerSecurityVolumes" -}}
+{{- $lines := list -}}
+{{- if include "kafka.isTls" . -}}
+{{- $lines = append $lines (printf "- name: kafka-pem\n  secret:\n    secretName: %s\n    defaultMode: 0440" (include "kafka.tlsSecretName" (dict "ctx" . "role" "broker"))) -}}
+{{- $lines = append $lines "- name: kafka-secrets\n  emptyDir: {}" -}}
+{{- if include "kafka.isSasl" . -}}
+{{- $lines = append $lines (printf "- name: kafka-auth\n  secret:\n    secretName: %s\n    defaultMode: 0440" (include "kafka.authSecretName" .)) -}}
+{{- end -}}
+{{- else if include "kafka.isSasl" . -}}
+{{- $lines = append $lines (printf "- name: kafka-secrets\n  secret:\n    secretName: %s\n    defaultMode: 0440" (include "kafka.authSecretName" .)) -}}
+{{- end -}}
+{{- join "\n" $lines -}}
+{{- end -}}
+
+{{- define "kafka.brokerSecurityVolumeMounts" -}}
+{{- $lines := list -}}
+{{- $lines = append $lines "- name: kafka-secrets\n  mountPath: /etc/kafka/secrets\n  readOnly: true" -}}
+{{- if include "kafka.isTls" . -}}
+{{- $lines = append $lines "- name: kafka-pem\n  mountPath: /etc/kafka/pem\n  readOnly: true" -}}
+{{- if include "kafka.isSasl" . -}}
+{{- $lines = append $lines "- name: kafka-auth\n  mountPath: /etc/kafka/auth\n  readOnly: true" -}}
+{{- end -}}
+{{- end -}}
+{{- join "\n" $lines -}}
+{{- end -}}
+
+{{/* 初始化容器只在开 TLS 时出现：把 PEM 转成 PKCS12，并把 JAAS 一并搬进可写目录 */}}
+{{- define "kafka.securityInitContainer" -}}
+{{- if include "kafka.isTls" . -}}
+{{- $img := include "kafka.image" . -}}
+{{- if .Values.tls.initImage -}}
+{{- $img = toString .Values.tls.initImage -}}
+{{- end -}}
+- name: secrets-init
+  image: {{ $img | quote }}
+  imagePullPolicy: {{ .Values.image.pullPolicy }}
+  command:
+    - /bin/sh
+    - -c
+    - |
+      set -eu
+      dest=/etc/kafka/secrets
+      mkdir -p "$dest"
+
+      # SASL：JAAS 文件搬进可写目录（readOnly 的 Secret 挂载点没法被 KAFKA_OPTS 之外的东西共用）
+      if [ -f /etc/kafka/auth/broker_jaas.conf ]; then
+        cp /etc/kafka/auth/broker_jaas.conf "$dest/broker_jaas.conf"
+      fi
+
+      # TLS：chart 自签的 PEM 需要转成 PKCS12；
+      #      用户自备（certSource=existing）时没有 server.crt，原样复制即可
+      if [ -f /etc/kafka/pem/server.crt ]; then
+        if ! command -v openssl >/dev/null 2>&1; then
+          echo "ERROR: 当前镜像里没有 openssl，无法把 PEM 证书转成 PKCS12。" >&2
+          echo "       三种解法：1) 换用自带 openssl 的镜像；2) 设置 tls.initImage 指向一个带 openssl 的小镜像；" >&2
+          echo "                 3) 设 tls.certSource=existing，直接提供 PKCS12/JKS 密钥库。" >&2
+          exit 1
+        fi
+        cp /etc/kafka/pem/keystore.creds "$dest/{{ include "kafka.tlsKeystoreCredentialsFile" . }}"
+        cp /etc/kafka/pem/truststore.creds "$dest/{{ include "kafka.tlsTruststoreCredentialsFile" . }}"
+        pass=$(cat /etc/kafka/pem/keystore.creds)
+        openssl pkcs12 -export -name kafka \
+          -inkey /etc/kafka/pem/server.key \
+          -in /etc/kafka/pem/server.crt \
+          -certfile /etc/kafka/pem/ca.crt \
+          -out "$dest/{{ include "kafka.tlsKeystoreFilename" . }}" \
+          -passout "pass:$pass"
+        openssl pkcs12 -export -nokeys -name ca \
+          -in /etc/kafka/pem/ca.crt \
+          -out "$dest/{{ include "kafka.tlsTruststoreFilename" . }}" \
+          -passout "pass:$pass"
+      else
+        for f in /etc/kafka/pem/*; do
+          if [ -f "$f" ]; then cp "$f" "$dest/"; fi
+        done
+      fi
+
+      chmod 0440 "$dest"/* 2>/dev/null || true
+  securityContext:
+    {{- toYaml .Values.containerSecurityContext | nindent 4 }}
+  volumeMounts:
+    - name: kafka-secrets
+      mountPath: /etc/kafka/secrets
+    - name: kafka-pem
+      mountPath: /etc/kafka/pem
+      readOnly: true
+    {{- if include "kafka.isSasl" . }}
+    - name: kafka-auth
+      mountPath: /etc/kafka/auth
+      readOnly: true
+    {{- end }}
 {{- end -}}
 {{- end -}}

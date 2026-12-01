@@ -83,10 +83,15 @@ kafka:
   externalPort: 9094
   # -- 数据目录（既是 PVC 挂载点，也是 log.dirs）
   logDirs: /var/lib/kafka/data
-  # -- 内部监听器名称，broker 之间互相通信用的那个
-  interBrokerListenerName: PLAINTEXT
-  # -- 监听器名与安全协议映射
-  listenerSecurityProtocolMap: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT"
+  # -- 内部监听器名称（broker 之间互相通信用的那个）。
+  #    留空 = 自动取 auth.protocol 的值（监听器名与协议名一致）。
+  #    只有当你自建了额外的监听器、想指定别的名字时才需要填。
+  interBrokerListenerName: ""
+  # -- 监听器名与安全协议映射。留空 = 按 auth.protocol 自动生成，
+  #    形如 "CONTROLLER:PLAINTEXT,SASL_SSL:SASL_SSL,EXTERNAL:SASL_SSL"。
+  #    注意 CONTROLLER 监听器始终是 PLAINTEXT：它只走集群内网、由 NetworkPolicy
+  #    限制在本 release 内，强制加密收益很小却会让控制器选主更脆弱。
+  listenerSecurityProtocolMap: ""
   # -- 追加 / 覆盖 server.properties 里的任意配置。键写 Kafka 原始配置名（含点号），
   #    chart 会转成 KAFKA_<大写_下划线> 环境变量，例如：
   #      config:
@@ -102,6 +107,149 @@ kafka:
   # -- 追加到容器的原始环境变量，元素为 {name, value} 或 valueFrom。
   #    常用：KAFKA_HEAP_OPTS、KAFKA_OPTS、KAFKA_LOG4J_OPTS、KAFKA_JMX_PORT
   extraEnv: []
+
+# ============================================================================
+# 认证（密码认证）
+#
+# 四种协议组合，由 auth.protocol 一次选定 —— 监听器名字就叫协议名：
+#
+#   PLAINTEXT       无密码、不加密                    ← 默认，只适合可信内网 / 测试
+#   SASL_PLAINTEXT  密码认证、链路不加密
+#   SSL             只做 TLS 加密，不做密码认证
+#   SASL_SSL        密码认证 + TLS 加密               ← 生产推荐
+#
+# 「无密码」这一档就是 PLAINTEXT 与 SSL：此时 auth.sasl 整段被忽略，
+# chart 不会渲染认证 Secret，也不会给容器塞任何 SASL 环境变量。
+#
+# 认证机制（仅 SASL_* 生效，三选一）：
+#   PLAIN          账号密码静态写进 JAAS 文件，配置直观；
+#                  代价是凭据随文件明文落盘，且改密码只需重启（不走元数据）
+#   SCRAM-SHA-256  凭据以加盐摘要存进 __cluster_metadata，不落配置文件
+#   SCRAM-SHA-512  同上，摘要更强（默认）
+#
+# 关于 SCRAM 的一个硬限制（务必先读再改密码）：
+#   SCRAM 用户存在集群元数据里，首次启动时库里没有用户、broker 自己都认证不了，
+#   所以 chart 用 STORAGE_FORMAT_ARGS 在「第一次格式化存储」时把用户种进去。
+#   格式化只会发生一次，之后启动会跳过 —— 因此**改 values 里的密码不会生效**。
+#   轮换密码必须走 kafka-configs --alter --add-config，或卸载重装（会丢数据）。
+#   详见 README「认证与加密」。
+# ============================================================================
+auth:
+  # -- 协议：PLAINTEXT / SASL_PLAINTEXT / SSL / SASL_SSL
+  protocol: PLAINTEXT
+  # -- 使用已有的认证 Secret，填了就不再渲染 <fullname>-auth。
+  #    该 Secret 需包含 broker_jaas.conf、storage-format-args 两个键
+  #    （键名与 chart 生成的完全一致即可，可先用 chart 生成一次再导出改造）。
+  existingSecret: ""
+  sasl:
+    # -- 机制：PLAIN / SCRAM-SHA-256 / SCRAM-SHA-512
+    mechanism: SCRAM-SHA-512
+    # -- broker 之间互连使用的账号名
+    interBrokerUsername: broker
+    # -- broker 互连账号的密码。留空则自动生成 24 位随机串，
+    #    helm upgrade 时从已存在的 Secret 读回，不会把在跑的集群打断。
+    interBrokerPassword: ""
+    # -- 客户端账号清单。password 留空同样自动生成并在升级时复用。
+    #    superUser: true 的账号在开启 authorization 后拥有全部权限。
+    users:
+      - username: admin
+        password: ""
+        superUser: true
+      - username: app
+        password: ""
+        superUser: false
+  # ==========================================================================
+  # ACL 鉴权（可选，仅在 SASL_* 下有意义）
+  #
+  # 打开后使用 KRaft 内置的 StandardAuthorizer，默认拒绝（no-acl-found=false）。
+  # 此时只有 super.users 里的账号能用，其余账号必须显式授权，例如：
+  #   kubectl exec -it <pod> -- kafka-acls.sh --bootstrap-server localhost:9092 \
+  #     --add --allow-principal User:app --operation Read --topic app- --resource-pattern-type prefixed
+  # 不开也能用 —— 密码认证解决「你是谁」，ACL 解决「你能干什么」，两者独立。
+  # ==========================================================================
+  authorization:
+    # -- 是否启用 ACL 鉴权
+    enabled: false
+    # -- 额外超级用户（不含 User: 前缀）。inter-broker 账号与
+    #    users[].superUser=true 的账号会自动并入，不用在这里重复写。
+    superUsers: []
+
+# ============================================================================
+# 传输加密（TLS）
+#
+# 该段只在 auth.protocol 为 SSL / SASL_SSL 时生效，不需要单独的 enabled 开关 ——
+# 协议名里带 SSL 就开，不带就关。这样避免「协议说 PLAINTEXT、TLS 段却开着」
+# 这种自相矛盾的配置。
+#
+# 两种证书来源：
+#   auto     chart 自己签发：genCA 生成自签 CA，genSignedCert 按角色签服务端证书，
+#            默认 36500 天（100 年）。SAN 覆盖该角色所有 Pod 的 FQDN 通配，
+#            因此 3 副本共用一张证书 —— 这是 Bitnami 等主流 chart 的通行做法。
+#            helm upgrade 时若 Secret 已存在则原样复用，不会重签把客户端打断。
+#            想换证：kubectl delete secret <fullname>-tls-ca <fullname>-tls-broker 后再 upgrade。
+#   existing 你自备 Secret，chart 只负责挂载与配置。适合已有企业 CA 的场景。
+#
+# 为什么 auto 模式要多跑一个初始化容器：
+#   本镜像的 configure 脚本一旦发现 advertised.listeners 里有 SSL://，
+#   就会强制要求 keystore 文件名与「keystore 密码文件」同时存在，
+#   并把密码文件内容塞进 ssl.keystore.password。
+#   而 Kafka 对 PEM 类型明确禁止设置 ssl.keystore.password
+#   （DefaultSslEngineFactory: "SSL key store password cannot be specified with PEM format"），
+#   两者直接冲突 —— 所以 PEM 没法直接喂给这个镜像。
+#   于是 chart 生成 PEM 后，由初始化容器用 openssl 转成 PKCS12 再交给 broker。
+#   镜像里必须有 openssl；缺失时容器会直接报错并给出提示，不会静默降级。
+# ============================================================================
+tls:
+  # -- 证书来源：auto / existing
+  certSource: auto
+  # -- 服务端证书有效期（天）。36500 天 = 100 年，自签场景下等于不过期
+  validityDays: 36500
+  # -- CA 证书有效期（天）
+  caValidityDays: 36500
+  # -- 服务端证书 CN。留空 = <broker StatefulSet 名>，SAN 才是校验依据，CN 仅为可读性
+  commonName: ""
+  # -- 额外 SAN 域名。auto 模式已自动覆盖所有 Pod 的 FQDN，这里补外部访问用的域名，
+  #    例如 broker.external.hostPattern 展开后的 kafka-0.corp.example.com。
+  #    漏了会导致客户端 hostname 校验失败（PKIX path / No subject alternative names）。
+  extraDnsNames: []
+  # -- 额外 SAN IP
+  extraIpAddresses: []
+  # -- 是否校验对端主机名：https（默认，推荐）/ ""（关闭校验，仅排障时用）
+  endpointIdentificationAlgorithm: https
+  # -- 客户端证书校验：none / requested / required
+  #    注意：SSL 协议（无 SASL）下，none 等于「只加密不认证」，任何能连上端口的
+  #    客户端都被放行；要真正做认证必须设 required，并给客户端签发 CA 签名的证书。
+  clientAuth: none
+  # -- certSource=existing 时使用的 Secret 名。该 Secret 挂到 /etc/kafka/pem，
+  #    再由初始化容器搬到 /etc/kafka/secrets（与 auto 模式共用同一条装配路径）
+  existingSecret: ""
+  # ==========================================================================
+  # certSource=existing 时的文件名与类型（auto 模式会强制 PKCS12 并覆盖文件名）
+  # 键名与官方镜像的 KAFKA_SSL_* 约定一致，容器里按 /etc/kafka/secrets/<文件名> 查找
+  # ==========================================================================
+  # -- 密钥库类型：JKS / PKCS12 / PEM
+  keystoreType: PKCS12
+  # -- 密钥库文件名
+  keystoreFilename: kafka.keystore.p12
+  # -- 密钥库密码文件（文件内容就是密码明文，不是加密后的凭据）
+  keystoreCredentialsFile: kafka_keystore_creds
+  # -- 私钥密码文件；PKCS12/JKS 通常与密钥库密码相同，故默认指向同一个文件
+  keyCredentialsFile: kafka_keystore_creds
+  # -- 信任库类型
+  truststoreType: PKCS12
+  # -- 信任库文件名
+  truststoreFilename: kafka.truststore.p12
+  # -- 信任库密码文件
+  truststoreCredentialsFile: kafka_truststore_creds
+  # ==========================================================================
+  # auto 模式：初始化容器的镜像与密钥库口令
+  # ==========================================================================
+  # -- 初始化容器镜像（完整镜像地址，含 tag）。留空 = 复用主镜像（需要镜像里带 openssl）。
+  #    若你的镜像确实没有 openssl，可指向任意带 openssl 的小镜像，
+  #    例如 registry.internal/openssl:1.1.1（能跑 /bin/sh + openssl 即可）。
+  initImage: ""
+  # -- PKCS12 密钥库口令。留空自动生成 32 位随机串，升级时复用
+  keystorePassword: ""
 
 # ============================================================================
 # controller 角色
@@ -333,17 +481,21 @@ podLabels: {}
 # ============================================================================
 # 额外挂载
 #
-# 本 chart 不内置 SASL / TLS 的表单化配置：一旦要开加密，就得把 keystore、
-# truststore、jaas 配置挂进容器（镜像约定目录 /etc/kafka/secrets），
-# 再通过 kafka.extraEnv 打开对应监听器。这里给出挂载点，其余交给使用者：
+# 认证与 TLS 材料由 chart 自己管（见上面的 auth / tls 段，挂在 /etc/kafka/secrets），
+# 这里留给「业务侧还要往容器里塞别的东西」的场景：日志采集配置、自定义
+# log4j2.yaml、JMX exporter 的 javaagent 等等。
 #   extraVolumes:
-#     - name: kafka-secrets
-#       secret:
-#         secretName: kafka-tls
+#     - name: log4j2
+#       configMap:
+#         name: kafka-log4j2
 #   extraVolumeMounts:
-#     - name: kafka-secrets
-#       mountPath: /etc/kafka/secrets
+#     - name: log4j2
+#       mountPath: /mnt/shared/config
 #       readOnly: true
+#
+# 注意 /mnt/shared/config 是镜像约定的「用户挂载配置目录」：放进去的
+# server.properties / log4j2.yaml 会被复制到最终配置里，但 KAFKA_* 环境变量
+# 追加在后面、优先级更高。想整体接管配置就别用 KAFKA_* 那套（本 chart 不提供）。
 # ============================================================================
 # -- 追加到 Pod 的 volumes
 extraVolumes: []

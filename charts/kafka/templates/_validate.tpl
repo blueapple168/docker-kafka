@@ -93,4 +93,87 @@
 {{- if gt (len $ctrlHeadless) 63 -}}
   {{- fail (printf "\n[values 校验失败] 生成的 Service 名称过长（%d 字符 > 63）：%s\n请缩短 fullnameOverride。\n" (len $ctrlHeadless) $ctrlHeadless) -}}
 {{- end -}}
+
+{{- /* ---------------------------------------------------------------------
+     认证
+--------------------------------------------------------------------- */ -}}
+{{- $proto := toString .Values.auth.protocol | upper -}}
+{{- if not (has $proto (list "PLAINTEXT" "SASL_PLAINTEXT" "SSL" "SASL_SSL")) -}}
+  {{- fail (printf "\n[values 校验失败] auth.protocol = %q 不是合法取值。\n只能是下面四种之一：\n  PLAINTEXT       无密码、不加密\n  SASL_PLAINTEXT  密码认证、不加密\n  SSL             只加密、不做密码认证\n  SASL_SSL        密码认证 + 加密\n" (toString .Values.auth.protocol)) -}}
+{{- end -}}
+
+{{- if hasPrefix "SASL_" $proto -}}
+  {{- $mech := toString .Values.auth.sasl.mechanism | upper -}}
+  {{- if not (has $mech (list "PLAIN" "SCRAM-SHA-256" "SCRAM-SHA-512")) -}}
+    {{- fail (printf "\n[values 校验失败] auth.sasl.mechanism = %q 不是合法取值。\n只能是 PLAIN / SCRAM-SHA-256 / SCRAM-SHA-512。\n" (toString .Values.auth.sasl.mechanism)) -}}
+  {{- end -}}
+  {{- $ibUser := toString .Values.auth.sasl.interBrokerUsername -}}
+  {{- if not $ibUser -}}
+    {{- fail "\n[values 校验失败] auth.sasl.interBrokerUsername 为空。\nbroker 之间互连也要认证，必须有一个集群内部账号，例如 broker。\n" -}}
+  {{- end -}}
+  {{- $seen := list -}}
+  {{- range $i, $u := .Values.auth.sasl.users -}}
+    {{- $n := toString $u.username -}}
+    {{- if not $n -}}
+      {{- fail (printf "\n[values 校验失败] auth.sasl.users[%d].username 为空。\n" $i) -}}
+    {{- end -}}
+    {{- if has $n $seen -}}
+      {{- fail (printf "\n[values 校验失败] auth.sasl.users 里用户名 %q 重复。\nSCRAM/PLAIN 的用户名在集群内唯一，重复会导致后一个把前一个覆盖掉。\n" $n) -}}
+    {{- end -}}
+    {{- if eq $n $ibUser -}}
+      {{- fail (printf "\n[values 校验失败] auth.sasl.users 里的 %q 与 interBrokerUsername 同名。\n内部账号与客户端账号请分开，否则轮换密码时会互相牵连。\n" $n) -}}
+    {{- end -}}
+    {{- $seen = append $seen $n -}}
+  {{- end -}}
+  {{- if .Values.auth.authorization.enabled -}}
+    {{- if not (include "kafka.superUsers" .) -}}
+      {{- fail "\n[values 校验失败] 开启了 auth.authorization 但没有任何超级用户。\nsuper.users 为空时，开启 ACL 后连 broker 自己都无权操作元数据。\n请至少保留 inter-broker 账号（正常配置下会自动并入）。\n" -}}
+    {{- end -}}
+  {{- end -}}
+{{- else -}}
+  {{- if .Values.auth.authorization.enabled -}}
+    {{- fail (printf "\n[values 校验失败] auth.authorization.enabled=true，但 auth.protocol = %s 没有密码认证。\nACL 鉴权依赖 SASL 提供「你是谁」，没有 SASL 时所有请求都以 ANONYMOUS 身份进来，\n开启 ACL 只会把整个集群锁死。请把 auth.protocol 改成 SASL_PLAINTEXT 或 SASL_SSL。\n" $proto) -}}
+  {{- end -}}
+  {{- if .Values.auth.existingSecret -}}
+    {{- fail "\n[values 校验失败] auth.existingSecret 已填写，但 auth.protocol 不是 SASL_*。\n没有 SASL 就不会挂载认证材料，这个 Secret 永远不会被用到，多半是 protocol 忘了改。\n" -}}
+  {{- end -}}
+{{- end -}}
+
+{{- /* ---------------------------------------------------------------------
+     TLS
+--------------------------------------------------------------------- */ -}}
+{{- if hasSuffix "SSL" $proto -}}
+  {{- $src := toString .Values.tls.certSource -}}
+  {{- if not (has $src (list "auto" "existing")) -}}
+    {{- fail (printf "\n[values 校验失败] tls.certSource = %q 不是合法取值。\n只能是 auto（chart 自签）或 existing（使用你自备的 Secret）。\n" $src) -}}
+  {{- end -}}
+  {{- $ca := toString .Values.tls.clientAuth -}}
+  {{- if not (has $ca (list "none" "requested" "required")) -}}
+    {{- fail (printf "\n[values 校验失败] tls.clientAuth = %q 不是合法取值。\n只能是 none / requested / required。\n" $ca) -}}
+  {{- end -}}
+  {{- $days := int .Values.tls.validityDays -}}
+  {{- if lt $days 1 -}}
+    {{- fail (printf "\n[values 校验失败] tls.validityDays = %d，必须 >= 1。\n默认 36500（100 年），自签场景下等于不过期。\n" $days) -}}
+  {{- end -}}
+  {{- if lt (int .Values.tls.caValidityDays) $days -}}
+    {{- fail (printf "\n[values 校验失败] tls.caValidityDays = %d 小于 tls.validityDays = %d。\nCA 比服务端证书先过期，证书链在校验时会直接判为无效。\nCA 的有效期必须 >= 服务端证书。\n" (int .Values.tls.caValidityDays) $days) -}}
+  {{- end -}}
+  {{- if eq $src "existing" -}}
+    {{- if not .Values.tls.existingSecret -}}
+      {{- fail "\n[values 校验失败] tls.certSource=existing 但 tls.existingSecret 为空。\n请填写包含 keystore / truststore / 口令文件的 Secret 名称。\n该 Secret 会被整体挂到 /etc/kafka/secrets，键名要与 tls.keystoreFilename 等字段对得上。\n" -}}
+    {{- end -}}
+    {{- if not .Values.tls.keystoreFilename -}}
+      {{- fail "\n[values 校验失败] tls.keystoreFilename 为空。\n镜像的 configure 脚本会用它在 /etc/kafka/secrets 下找密钥库文件，不能留空。\n" -}}
+    {{- end -}}
+    {{- if and (ne $ca "none") (not .Values.tls.truststoreFilename) -}}
+      {{- fail "\n[values 校验失败] tls.clientAuth 不是 none，但 tls.truststoreFilename 为空。\n校验客户端证书必须有信任库。\n" -}}
+    {{- end -}}
+  {{- else -}}
+    {{- /*
+      自签模式下不校验 broker.external 的域名是否进了 SAN：
+      客户端可以关掉主机名校验，硬失败反而挡掉合法用法。
+      这个提示放在 NOTES.txt 里输出。
+    */ -}}
+  {{- end -}}
+{{- end -}}
 {{- end -}}

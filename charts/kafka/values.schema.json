@@ -218,13 +218,11 @@
         },
         "interBrokerListenerName": {
           "type": "string",
-          "minLength": 1,
-          "description": "broker 之间通信用的监听器名称"
+          "description": "broker 之间通信用的监听器名称；留空则自动取 auth.protocol"
         },
         "listenerSecurityProtocolMap": {
           "type": "string",
-          "minLength": 1,
-          "description": "监听器名与安全协议映射"
+          "description": "监听器名与安全协议映射；留空则按 auth.protocol 自动生成"
         },
         "config": {
           "type": "object",
@@ -247,6 +245,121 @@
           },
           "description": "追加到容器的原始环境变量，元素为 {name, value} 或 {name, valueFrom}"
         }
+      }
+    },
+
+    "auth": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "认证配置。auth.protocol 一次决定「要不要密码」与「要不要加密」",
+      "properties": {
+        "protocol": {
+          "type": "string",
+          "enum": ["PLAINTEXT", "SASL_PLAINTEXT", "SSL", "SASL_SSL"],
+          "description": "PLAINTEXT = 无密码不加密；SASL_PLAINTEXT = 密码认证不加密；SSL = 只加密不认证；SASL_SSL = 密码认证 + 加密"
+        },
+        "existingSecret": {
+          "type": "string",
+          "description": "已有认证 Secret 名称（需含 broker_jaas.conf 与 storage-format-args 两个键）；留空则 chart 自动生成"
+        },
+        "sasl": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "仅 auth.protocol 为 SASL_* 时生效",
+          "properties": {
+            "mechanism": {
+              "type": "string",
+              "enum": ["PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512"],
+              "description": "认证机制。PLAIN 的凭据静态写在 JAAS 里；SCRAM 的凭据以摘要形式存进集群元数据"
+            },
+            "interBrokerUsername": {
+              "type": "string",
+              "description": "broker 之间互连使用的账号名"
+            },
+            "interBrokerPassword": {
+              "type": "string",
+              "description": "broker 互连账号密码；留空自动生成 24 位随机串，升级时复用"
+            },
+            "users": {
+              "type": "array",
+              "description": "客户端账号清单",
+              "items": {
+                "type": "object",
+                "additionalProperties": true,
+                "properties": {
+                  "username": { "type": "string", "minLength": 1 },
+                  "password": { "type": "string" },
+                  "superUser": { "type": "boolean" }
+                },
+                "required": ["username"]
+              }
+            }
+          }
+        },
+        "authorization": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "ACL 鉴权（仅 SASL_* 下有意义）",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "superUsers": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "额外超级用户（不含 User: 前缀）"
+            }
+          }
+        }
+      }
+    },
+
+    "tls": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "传输加密配置，仅 auth.protocol 为 SSL / SASL_SSL 时生效",
+      "properties": {
+        "certSource": {
+          "type": "string",
+          "enum": ["auto", "existing"],
+          "description": "auto = chart 用 genCA/genSignedCert 自签；existing = 使用你自备的 Secret"
+        },
+        "validityDays": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "服务端证书有效期（天），默认 36500 = 100 年"
+        },
+        "caValidityDays": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "CA 证书有效期（天），必须不小于 validityDays"
+        },
+        "commonName": { "type": "string" },
+        "extraDnsNames": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "extraIpAddresses": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "endpointIdentificationAlgorithm": {
+          "type": "string",
+          "description": "https = 校验对端主机名（推荐）；空串 = 关闭校验"
+        },
+        "clientAuth": {
+          "type": "string",
+          "enum": ["none", "requested", "required"],
+          "description": "是否校验客户端证书。SSL 协议下 none 等于只加密不认证"
+        },
+        "existingSecret": { "type": "string" },
+        "keystoreType": { "type": "string", "enum": ["JKS", "PKCS12", "PEM"] },
+        "keystoreFilename": { "type": "string" },
+        "keystoreCredentialsFile": { "type": "string" },
+        "keyCredentialsFile": { "type": "string" },
+        "truststoreType": { "type": "string", "enum": ["JKS", "PKCS12", "PEM"] },
+        "truststoreFilename": { "type": "string" },
+        "truststoreCredentialsFile": { "type": "string" },
+        "initImage": { "type": "string" },
+        "keystorePassword": { "type": "string" }
       }
     },
 

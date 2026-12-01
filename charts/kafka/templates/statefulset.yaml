@@ -1,6 +1,7 @@
 {{- $sts := include "kafka.brokerStsName" . -}}
 {{- $headless := include "kafka.brokerHeadlessName" . -}}
 {{- $isCombined := include "kafka.isCombined" . -}}
+{{- $protocol := include "kafka.protocol" . -}}
 {{- $storageClass := include "kafka.storageClass" (dict "persistence" .Values.broker.persistence) -}}
 {{- include "kafka.validate" . -}}
 {{- /*
@@ -87,15 +88,30 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- if or (not .Values.broker.persistence.enabled) .Values.extraVolumes }}
+      {{- $secVolumes := include "kafka.brokerSecurityVolumes" . }}
+      {{- if or (not .Values.broker.persistence.enabled) .Values.extraVolumes $secVolumes }}
       volumes:
         {{- if not .Values.broker.persistence.enabled }}
         - name: data
           emptyDir: {}
         {{- end }}
+        {{- with $secVolumes }}
+        {{- . | nindent 8 }}
+        {{- end }}
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
+      {{- end }}
+      {{- if include "kafka.isTls" . }}
+      {{- /*
+        TLS 材料准备容器（只在开 TLS 时出现）
+        职责：把 Secret 里的 PEM 转成 PKCS12，并顺带把 JAAS 文件搬进可写目录。
+        为什么不能省：本镜像的 configure 脚本强制要求 keystore 口令文件存在，
+        而 Kafka 又禁止 PEM 类型设置 ssl.keystore.password，两者直接冲突，
+        只能在这里换成 PKCS12 绕过去（详见 values.yaml 里 tls 段的说明）。
+      */}}
+      initContainers:
+        {{- include "kafka.securityInitContainer" . | nindent 8 }}
       {{- end }}
       containers:
         - name: kafka
@@ -121,7 +137,7 @@ spec:
 
               ordinal="${POD_NAME##*-}"
               export KAFKA_NODE_ID=$(( ordinal + {{ int .Values.broker.nodeIdBase }} ))
-              export KAFKA_ADVERTISED_LISTENERS="PLAINTEXT://${POD_NAME}.{{ $headless }}.{{ .Release.Namespace }}.svc.{{ .Values.clusterDomain }}:{{ int .Values.kafka.brokerPort }}"
+              export KAFKA_ADVERTISED_LISTENERS="{{ $protocol }}://${POD_NAME}.{{ $headless }}.{{ .Release.Namespace }}.svc.{{ .Values.clusterDomain }}:{{ int .Values.kafka.brokerPort }}"
               {{- if .Values.broker.external.enabled }}
               HOST_PATTERN={{ .Values.broker.external.hostPattern | quote }}
               ext_host="${HOST_PATTERN/{ordinal}/$ordinal}"
@@ -161,9 +177,9 @@ spec:
             - name: KAFKA_CONTROLLER_LISTENER_NAMES
               value: "CONTROLLER"
             - name: KAFKA_LISTENER_SECURITY_PROTOCOL_MAP
-              value: {{ .Values.kafka.listenerSecurityProtocolMap | quote }}
+              value: {{ include "kafka.listenerProtocolMap" . | quote }}
             - name: KAFKA_INTER_BROKER_LISTENER_NAME
-              value: {{ .Values.kafka.interBrokerListenerName | quote }}
+              value: {{ include "kafka.interBrokerListenerName" . | quote }}
             - name: KAFKA_CONTROLLER_QUORUM_VOTERS
               value: {{ include "kafka.controllerQuorumVoters" . | quote }}
             - name: KAFKA_LOG_DIRS
@@ -172,7 +188,22 @@ spec:
             - name: KAFKA_HEAP_OPTS
               value: {{ . | quote }}
             {{- end }}
+            {{- /*
+              SCRAM 凭据的声明式引导：只在「combined 模式 + SASL + 非 PLAIN」时注入。
+              STORAGE_FORMAT_ARGS 不带 KAFKA_ 前缀，镜像不会把它当成 server.properties，
+              而是原样追加到 kafka-storage format 的参数里；格式化只在首次启动发生，
+              所以这段内容之后不会再被执行 —— 也意味着改密码不生效，详见 README。
+              separated 模式下由 controller 的 StatefulSet 负责注入（元数据日志归它所有）。
+            */}}
+            {{- if and (include "kafka.needsScramBootstrap" .) $isCombined }}
+            - name: STORAGE_FORMAT_ARGS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "kafka.authSecretName" . }}
+                  key: storage-format-args
+            {{- end }}
             {{- include "kafka.configEnv" . | nindent 12 }}
+            {{- include "kafka.brokerSecurityEnv" . | nindent 12 }}
             {{- with .Values.kafka.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -183,6 +214,10 @@ spec:
           volumeMounts:
             - name: data
               mountPath: {{ .Values.kafka.logDirs }}
+            {{- $secMounts := include "kafka.brokerSecurityVolumeMounts" . }}
+            {{- with $secMounts }}
+            {{- . | nindent 12 }}
+            {{- end }}
             {{- with .Values.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

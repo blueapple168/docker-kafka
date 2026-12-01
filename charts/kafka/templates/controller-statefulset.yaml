@@ -136,7 +136,7 @@ spec:
             - name: KAFKA_CONTROLLER_LISTENER_NAMES
               value: "CONTROLLER"
             - name: KAFKA_LISTENER_SECURITY_PROTOCOL_MAP
-              value: {{ .Values.kafka.listenerSecurityProtocolMap | quote }}
+              value: {{ include "kafka.listenerProtocolMap" . | quote }}
             - name: KAFKA_CONTROLLER_QUORUM_VOTERS
               value: {{ include "kafka.controllerQuorumVoters" . | quote }}
             - name: KAFKA_LOG_DIRS
@@ -144,6 +144,19 @@ spec:
             {{- with .Values.controller.heapOpts }}
             - name: KAFKA_HEAP_OPTS
               value: {{ . | quote }}
+            {{- end }}
+            {{- /*
+              SCRAM 凭据的引导参数。
+              separated 模式下元数据日志只由 controller 拥有，所以 --add-scram 必须打在
+              这里；打在 broker 上是无效的（Formatter 只在有 controller 角色的节点上
+              写 bootstrap records，broker-only 节点解析完就丢弃）。
+            */}}
+            {{- if include "kafka.needsScramBootstrap" . }}
+            - name: STORAGE_FORMAT_ARGS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "kafka.authSecretName" . }}
+                  key: storage-format-args
             {{- end }}
             {{- with .Values.kafka.extraEnv }}
             {{- toYaml . | nindent 12 }}

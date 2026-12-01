@@ -121,19 +121,27 @@ docker exec -it kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhos
 ### 3.4 Kubernetes（Helm）
 
 仓库内提供 Helm chart（[charts/kafka](charts/kafka)），支持 `combined` / `separated`
-两种 KRaft 部署形态、镜像可整体替换、StorageClass 自动探测与卸载自动清理：
+两种 KRaft 部署形态、镜像可整体替换、StorageClass 自动探测、卸载自动清理，
+以及内置的密码认证与 TLS：
 
 ```bash
-# 合设模式（默认，3 个 Pod）
+# 合设模式（默认，3 个 Pod，无认证）
 helm install kafka ./charts/kafka -n middleware --create-namespace
 
 # 分离模式（3 controller + 3 broker，生产推荐）
 helm install kafka ./charts/kafka -n middleware --create-namespace --set mode=separated
 
+# 密码认证（SCRAM-SHA-512）+ TLS 加密，证书由 chart 自签（默认 100 年）
+helm install kafka ./charts/kafka -n middleware --create-namespace \
+  --set auth.protocol=SASL_SSL
+
 # 换成内网私有仓库里的同一份镜像
 helm install kafka ./charts/kafka -n middleware --create-namespace \
   --set image.registry=mcr.dev.mop.cnpc:8443 --set image.repository=library/kafka
 ```
+
+`auth.protocol` 一个开关切四档：`PLAINTEXT`（无密码）/ `SASL_PLAINTEXT`（密码认证）/
+`SSL`（只加密）/ `SASL_SSL`（两者兼有）；SASL 支持 `PLAIN` 与 `SCRAM-SHA-256/512`。
 
 chart 只依赖镜像的 `KAFKA_*` 环境变量与 `CLUSTER_ID` 约定，因此 jvm / native 两个变体
 可以随时切换（`--set image.variant=native`）。完整参数与设计说明见

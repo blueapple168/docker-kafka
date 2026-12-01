@@ -193,6 +193,108 @@ descriptors:
       - 'urn:alm:descriptor:description:en:PVC size per controller pod'
       - 'urn:alm:descriptor:description:zh:每个 controller Pod 的 PVC 容量。10Gi 通常足够（只存 __cluster_metadata）'
 
+  # ------------------------------ 安全配置 ------------------------------
+  - path: auth.protocol
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:securityConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:select:PLAINTEXT'
+      - 'urn:alm:descriptor:com.tectonic.ui:select:SASL_PLAINTEXT'
+      - 'urn:alm:descriptor:com.tectonic.ui:select:SSL'
+      - 'urn:alm:descriptor:com.tectonic.ui:select:SASL_SSL'
+      - 'urn:alm:descriptor:com.tectonic.default:PLAINTEXT'
+      - 'urn:alm:descriptor:label:en:Security Protocol'
+      - 'urn:alm:descriptor:label:zh:安全协议'
+      - 'urn:alm:descriptor:description:en:PLAINTEXT = no password, no encryption; SASL_PLAINTEXT = password only; SSL = encryption only; SASL_SSL = both'
+      - 'urn:alm:descriptor:description:zh:PLAINTEXT = 无密码、不加密（仅可信内网）；SASL_PLAINTEXT = 密码认证、不加密；SSL = 只加密、不做密码认证；SASL_SSL = 密码认证 + 加密（生产推荐）。选 SASL_* 才会渲染认证账号，选 SSL/SASL_SSL 才会渲染 TLS 证书'
+
+  - path: auth.sasl.mechanism
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:securityConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:select:PLAIN'
+      - 'urn:alm:descriptor:com.tectonic.ui:select:SCRAM-SHA-256'
+      - 'urn:alm:descriptor:com.tectonic.ui:select:SCRAM-SHA-512'
+      - 'urn:alm:descriptor:com.tectonic.default:SCRAM-SHA-512'
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldDependency:auth.protocol:SASL_PLAINTEXT'
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldDependency:auth.protocol:SASL_SSL'
+      - 'urn:alm:descriptor:label:en:SASL Mechanism'
+      - 'urn:alm:descriptor:label:zh:认证机制'
+      - 'urn:alm:descriptor:description:en:PLAIN stores credentials in a JAAS file; SCRAM stores salted digests in the cluster metadata'
+      - 'urn:alm:descriptor:description:zh:PLAIN 把账号密码静态写在 JAAS 文件里；SCRAM 以加盐摘要存进集群元数据，不落配置文件。注意 SCRAM 用户只在首次格式化存储时种入，之后改密码不生效，轮换需用 kafka-configs --alter'
+
+  - path: auth.sasl.interBrokerUsername
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:securityConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:broker'
+      - 'urn:alm:descriptor:label:en:Inter-broker Username'
+      - 'urn:alm:descriptor:label:zh:broker 互连账号'
+      - 'urn:alm:descriptor:description:en:Account used between brokers; cannot collide with client accounts'
+      - 'urn:alm:descriptor:description:zh:broker 之间互连使用的账号名，不能与客户端账号重名'
+
+  - path: auth.sasl.interBrokerPassword
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:securityConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:password'
+      - 'urn:alm:descriptor:com.tectonic.default:'
+      - 'urn:alm:descriptor:label:en:Inter-broker Password'
+      - 'urn:alm:descriptor:label:zh:broker 互连密码'
+      - 'urn:alm:descriptor:description:en:Leave empty to auto-generate; reused on upgrade'
+      - 'urn:alm:descriptor:description:zh:留空则自动生成 24 位随机密码并写入 Secret，helm upgrade 时复用，不会把在跑的集群打断'
+
+  - path: auth.authorization.enabled
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:securityConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:booleanSwitch'
+      - 'urn:alm:descriptor:com.tectonic.default:false'
+      - 'urn:alm:descriptor:label:en:Enable ACL Authorization'
+      - 'urn:alm:descriptor:label:zh:启用 ACL 鉴权'
+      - 'urn:alm:descriptor:description:en:Only meaningful with SASL; deny-by-default, only super users can operate until ACLs are granted'
+      - 'urn:alm:descriptor:description:zh:仅 SASL_* 下有效。开启后默认拒绝，只有超级用户（内部账号与标记了 superUser 的账号）能用，其余需用 kafka-acls.sh 显式授权'
+
+  - path: tls.certSource
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:securityConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:select:auto'
+      - 'urn:alm:descriptor:com.tectonic.ui:select:existing'
+      - 'urn:alm:descriptor:com.tectonic.default:auto'
+      - 'urn:alm:descriptor:label:en:TLS Certificate Source'
+      - 'urn:alm:descriptor:label:zh:TLS 证书来源'
+      - 'urn:alm:descriptor:description:en:auto = chart self-signs CA and server cert; existing = use your own Secret'
+      - 'urn:alm:descriptor:description:zh:auto = chart 自签 CA 与服务端证书（SAN 覆盖全部 Pod 的 FQDN，默认 100 年有效）；existing = 使用你自备的 Secret。仅协议含 SSL 时生效'
+
+  - path: tls.validityDays
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:securityConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:number'
+      - 'urn:alm:descriptor:com.tectonic.default:36500'
+      - 'urn:alm:descriptor:label:en:Certificate Validity (days)'
+      - 'urn:alm:descriptor:label:zh:证书有效期（天）'
+      - 'urn:alm:descriptor:description:en:Default 36500 days = 100 years, i.e. never expires for self-signed use'
+      - 'urn:alm:descriptor:description:zh:默认 36500 天 = 100 年，自签场景下等于不过期，省掉「证书到期把集群搞挂」的事故。CA 有效期（tls.caValidityDays）必须不小于该值'
+
+  - path: tls.clientAuth
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:securityConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:select:none'
+      - 'urn:alm:descriptor:com.tectonic.ui:select:requested'
+      - 'urn:alm:descriptor:com.tectonic.ui:select:required'
+      - 'urn:alm:descriptor:com.tectonic.default:none'
+      - 'urn:alm:descriptor:label:en:Client Certificate Auth'
+      - 'urn:alm:descriptor:label:zh:客户端证书校验'
+      - 'urn:alm:descriptor:description:en:Under SSL without SASL, none means encryption only; set required for real mutual TLS'
+      - 'urn:alm:descriptor:description:zh:是否校验客户端证书。SSL 协议（无 SASL）下 none 等于只加密不认证，任何能连上端口的客户端都放行；要做双向认证必须设 required，并给客户端签发 CA 签名的证书'
+
+  - path: tls.existingSecret
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldGroup:securityConfiguration'
+      - 'urn:alm:descriptor:com.tectonic.ui:text'
+      - 'urn:alm:descriptor:com.tectonic.default:'
+      - 'urn:alm:descriptor:com.tectonic.ui:fieldDependency:tls.certSource:existing'
+      - 'urn:alm:descriptor:label:en:TLS Secret Name'
+      - 'urn:alm:descriptor:label:zh:TLS Secret 名称'
+      - 'urn:alm:descriptor:description:en:Must contain keystore, truststore and their password files under the configured names'
+      - 'urn:alm:descriptor:description:zh:该 Secret 会被挂到 /etc/kafka/secrets，键名必须与 tls.keystoreFilename / tls.truststoreFilename 及两个口令文件字段一致'
+
   # ------------------------------ 集群参数 ------------------------------
   - path: broker.replicaCount
     x-descriptors:

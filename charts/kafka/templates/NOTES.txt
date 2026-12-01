@@ -31,9 +31,73 @@ Kafka 已部署（separated：controller {{ int .Values.controller.replicaCount 
 
    注意：native 变体镜像里没有 bin/*.sh 脚本（只有 kafka.Kafka 一个二进制），
    上面这条命令只适用于 jvm 变体；native 请用外部客户端连引导地址验证。
+{{- if or (include "kafka.isSasl" .) (include "kafka.isTls" .) }}
+
+5) 安全配置（auth.protocol = {{ include "kafka.protocol" . }}）
+{{- if include "kafka.isSasl" . }}
+   认证机制: {{ include "kafka.saslMechanism" . }}
+   账号清单: kubectl -n {{ $ns }} get secret {{ include "kafka.authSecretName" . }} \
+             -o jsonpath='{.data.credentials\.txt}' | base64 -d
+   {{- if include "kafka.isTls" . }}
+   客户端配置（client.properties）：
+     security.protocol=SASL_SSL
+     sasl.mechanism={{ include "kafka.saslMechanism" . }}
+     sasl.jaas.config=org.apache.kafka.common.security.{{ if eq (include "kafka.saslMechanism" .) "PLAIN" }}plain.PlainLoginModule{{ else }}scram.ScramLoginModule{{ end }} required username="app" password="<上面查到的密码>";
+     ssl.truststore.location=/path/to/truststore.p12
+     ssl.truststore.password=<密钥库口令>
+   {{- else }}
+   客户端配置（client.properties）：
+     security.protocol=SASL_PLAINTEXT
+     sasl.mechanism={{ include "kafka.saslMechanism" . }}
+     sasl.jaas.config=org.apache.kafka.common.security.{{ if eq (include "kafka.saslMechanism" .) "PLAIN" }}plain.PlainLoginModule{{ else }}scram.ScramLoginModule{{ end }} required username="app" password="<上面查到的密码>";
+   {{- end }}
+
+   容器内自测要带上客户端配置：
+     kubectl -n {{ $ns }} exec -it {{ include "kafka.brokerStsName" . }}-0 -- \
+       /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:{{ $bp }} \
+       --command-config /etc/kafka/secrets/client.properties --list
+{{- if ne (include "kafka.saslMechanism" .) "PLAIN" }}
+
+   改密码不会生效（务必知道）：
+     SCRAM 用户只在「第一次格式化存储」时写进集群元数据，之后 helm upgrade 改
+     auth.sasl.*.password 对在跑的集群没有任何影响，broker 仍按旧摘要认证。
+     轮换顺序是「先改集群，再改 values」：
+       1) kubectl -n {{ $ns }} exec -it <pod> -- /opt/kafka/bin/kafka-configs.sh \
+            --bootstrap-server localhost:{{ $bp }} --alter \
+            --add-config '{{ include "kafka.saslMechanism" . }}=[password=新密码]' \
+            --entity-type users --entity-name <用户名>
+       2) 同步修改 values 里的密码，让下次重装与当前集群一致
+{{- end }}
+{{- if .Values.auth.authorization.enabled }}
+
+   已开启 ACL 鉴权（默认拒绝）。超级用户：
+     {{ include "kafka.superUsers" . }}
+   其余账号必须显式授权，例如给 app 授予 app- 前缀 topic 的读写：
+     kubectl -n {{ $ns }} exec -it {{ include "kafka.brokerStsName" . }}-0 -- \
+       /opt/kafka/bin/kafka-acls.sh --bootstrap-server localhost:{{ $bp }} \
+       --command-config /etc/kafka/secrets/client.properties \
+       --add --allow-principal User:app --operation All --topic app- --resource-pattern-type prefixed
+{{- end }}
+{{- end }}
+{{- if include "kafka.isTls" . }}
+   TLS 证书来源: {{ .Values.tls.certSource }}，服务端证书有效期 {{ int .Values.tls.validityDays }} 天
+   {{- if include "kafka.tlsAuto" . }}
+   CA 证书导出（给客户端做信任库）：
+     kubectl -n {{ $ns }} get secret {{ include "kafka.tlsCaSecretName" . }} \
+       -o jsonpath='{.data.ca\.crt}' | base64 -d > ca.crt
+   换证：kubectl -n {{ $ns }} delete secret {{ include "kafka.tlsCaSecretName" . }} {{ include "kafka.tlsSecretName" (dict "ctx" . "role" "broker") }} && helm upgrade ...
+   {{- if .Values.broker.external.enabled }}
+
+   注意：自签证书的 SAN 只覆盖了集群内 Pod 的 FQDN，外部客户端按
+        {{ .Values.broker.external.hostPattern }} 连进来时主机名校验会失败。
+        请把展开后的域名补进 tls.extraDnsNames。
+   {{- end }}
+   {{- end }}
+{{- end }}
+{{- end }}
 {{- if .Values.broker.external.enabled }}
 
-5) 集群外访问（每个 broker 一个 Service，地址按 hostPattern 展开）：
+6) 集群外访问（每个 broker 一个 Service，地址按 hostPattern 展开）：
    模板: {{ .Values.broker.external.hostPattern }}
    端口: {{ .Values.broker.external.advertisedPort | default .Values.kafka.externalPort }}
    对应 Service：
